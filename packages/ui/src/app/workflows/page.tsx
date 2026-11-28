@@ -9,10 +9,11 @@ import { useState } from 'react';
 export default function WorkflowsPage() {
   const queryClient = useQueryClient();
   const [domain, setDomain] = useState('');
+  const [showTagged, setShowTagged] = useState(false);
 
   const { data: workflows, isLoading } = useQuery({
-    queryKey: ['workflows'],
-    queryFn: () => api.listWorkflows(),
+    queryKey: ['workflows', showTagged],
+    queryFn: () => api.listWorkflows({ include_tagged: showTagged }),
     refetchInterval: 5000,
   });
 
@@ -62,6 +63,14 @@ export default function WorkflowsPage() {
             placeholder="Domain filter (optional)"
             className="border rounded-lg px-3 py-2 text-sm w-48"
           />
+          <label className="flex items-center gap-2 text-sm text-gray-600">
+            <input
+              type="checkbox"
+              checked={showTagged}
+              onChange={(e) => setShowTagged(e.target.checked)}
+            />
+            Show test runs
+          </label>
           <button
             onClick={() => startMutation.mutate()}
             disabled={startMutation.isPending}
@@ -99,6 +108,11 @@ export default function WorkflowsPage() {
                   <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusColor(w.status)}`}>
                     {w.status}
                   </span>
+                  {w.tag ? (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-purple-100 text-purple-700">
+                      {w.tag}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="text-sm text-gray-600">
                   Step: <span className="font-medium">{w.current_step || 'initializing'}</span>

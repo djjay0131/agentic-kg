@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -1088,15 +1089,62 @@ class WorkflowRunner:
           execution that is killed (platform timeout, OOM, deletion) cannot
           write its own failure, so the lease is the only evidence it is gone.
         """
-        await self.expire_stalled_dispatches()
+        # One metadata snapshot drives both sweeps. Reading each run's row
+        # again with ``_metadata`` made the list path O(N) store round trips
+        # (and the list endpoint called this once per run); the snapshot keeps
+        # it to one list query, with a write only for a run that actually
+        # expires.
+        snapshot = self._metadata_snapshot()
         now = datetime.now(timezone.utc)
+        await self._expire_stalled_dispatches_from(snapshot, now)
+        expired = await self._expire_leases_from(snapshot, now)
+        return expired
+
+    async def sweep_and_list_workflows(self) -> list[dict]:
+        """Close dead runs and return the list from **one** metadata query.
+
+        This is the list endpoint's read. The old path expired leases (one
+        list) and then called ``get_status`` per run (a metadata read plus a
+        checkpoint load each), which is why GET /api/agents/workflows took
+        15-25 s.
+        """
+        started = time.perf_counter()
+        try:
+            raw = self._list_metadata()
+        except Exception:  # noqa: BLE001 - a listing failure is best effort
+            logger.warning("could not list durable run metadata")
+            raw = []
+        merged = self._merge_snapshot(raw)
+        snapshot = {
+            str(meta["run_id"]): meta for meta in merged if meta.get("run_id")
+        }
+        now = datetime.now(timezone.utc)
+        stalled = await self._expire_stalled_dispatches_from(snapshot, now)
+        expired = await self._expire_leases_from(snapshot, now)
+        # ``_mark_failed`` updates this process's copy. Fold those rows into
+        # the (pre-expiry) listing so a job-owned run closed here is not
+        # masked by its stale durable status in the merge below.
+        closed = set(stalled) | set(expired)
+        if closed:
+            by_id = {str(m.get("run_id")): m for m in raw}
+            for run_id in closed:
+                local = self._workflows.get(run_id)
+                if local is not None:
+                    by_id[run_id] = dict(local)
+            raw = list(by_id.values())
+        rows = self._merge_snapshot(raw)
+        logger.info(
+            "workflow list: %d run(s) from one metadata query in %.0f ms",
+            len(rows),
+            (time.perf_counter() - started) * 1000,
+        )
+        return rows
+
+    async def _expire_leases_from(
+        self, snapshot: Mapping[str, dict], now: datetime
+    ) -> list[str]:
         expired: list[str] = []
-        run_ids = set(self._workflows)
-        for meta in self._list_metadata():
-            if meta.get("run_id"):
-                run_ids.add(str(meta["run_id"]))
-        for run_id in run_ids:
-            meta = self._metadata(run_id)
+        for run_id, meta in snapshot.items():
             if meta.get("status") != WorkflowStatus.RUNNING.value:
                 continue
             lease = str(meta.get("lease_until") or "")
@@ -1116,6 +1164,14 @@ class WorkflowRunner:
             logger.warning("closed %d expired workflow run(s): %s", len(expired), expired)
         return expired
 
+    def _metadata_snapshot(self) -> dict[str, dict]:
+        """One durable-metadata read for a sweep (no per-run round trips)."""
+        return {
+            str(meta["run_id"]): meta
+            for meta in self.list_workflows()
+            if meta.get("run_id")
+        }
+
     async def expire_stalled_dispatches(self) -> list[str]:
         """Fail runs whose decision was applied but no worker ever started.
 
@@ -1123,15 +1179,17 @@ class WorkflowRunner:
         ``heartbeat_at``. Dispatch writes neither, so an accepted-but-dead
         execution is visible instead of being mistaken for a slow worker.
         """
-        now = datetime.now(timezone.utc)
+        snapshot = self._metadata_snapshot()
+        return await self._expire_stalled_dispatches_from(
+            snapshot, datetime.now(timezone.utc)
+        )
+
+    async def _expire_stalled_dispatches_from(
+        self, snapshot: Mapping[str, dict], now: datetime
+    ) -> list[str]:
         threshold = _dispatch_watchdog_seconds()
         stalled: list[str] = []
-        run_ids = set(self._workflows)
-        for meta in self._list_metadata():
-            if meta.get("run_id"):
-                run_ids.add(str(meta["run_id"]))
-        for run_id in run_ids:
-            meta = self._metadata(run_id)
+        for run_id, meta in snapshot.items():
             if meta.get("status") != WorkflowStatus.RUNNING.value:
                 continue
             reference = (
@@ -1185,38 +1243,86 @@ class WorkflowRunner:
         Raises:
             KeyError: If ``run_id`` is not a tracked workflow.
         """
-        self._require_workflow(run_id)
         await self.expire_stale_leases()
+        state, _meta = await self.get_workflow_snapshot(run_id)
+        return state
+
+    async def get_workflow_snapshot(
+        self, run_id: str
+    ) -> tuple[ResearchState, dict]:
+        """One metadata read + one checkpoint load for the detail endpoint.
+
+        ``get_state`` used to read metadata through ``_require_workflow``,
+        again for the graph state, and again for the status; the detail page
+        then read it twice more. This is the single read the API detail path
+        needs: the durable row is loaded once (merged with this process's
+        copy) and the checkpoint once.
+        """
+        started = time.perf_counter()
+        durable = self._load_metadata(run_id)
+        local = self._workflows.get(run_id)
+        known = durable is not None or local is not None
+        if not known:
+            # Unknown to metadata. Check the checkpoint store before touching
+            # the graph (which may not exist on a runner built only for the
+            # registry guard). A known run skips this, so detail still does
+            # exactly one checkpoint load.
+            checker = getattr(
+                getattr(self, "_checkpointer", None), "has_thread", None
+            )
+            if checker is not None:
+                try:
+                    known = bool(checker(run_id))
+                except Exception:  # noqa: BLE001 - unknown on a store error
+                    known = False
+            if not known:
+                raise KeyError(f"Workflow {run_id} not found")
         thread_config = {"configurable": {"thread_id": run_id}}
         snapshot = await self._graph.aget_state(thread_config)
         values = dict(snapshot.values)
-        meta = self._metadata(run_id)
+
+        if durable is None:
+            meta = dict(local or {"run_id": run_id})
+        elif local is None:
+            meta = dict(durable)
+        else:
+            meta = {**local, **durable}
+            meta.setdefault("run_id", run_id)
+        if durable is not None:
+            self._run_baselines[run_id] = dict(durable)
+        self._workflows[run_id] = meta
+
         if not values:
             # A run that failed before its first checkpoint has metadata only.
-            if meta:
-                error = str(meta.get("error") or "")
-                return {
-                    "run_id": run_id,
-                    "status": meta.get("status", ""),
-                    "current_step": meta.get("current_step", ""),
-                    "created_at": meta.get("created_at", ""),
-                    "updated_at": meta.get("updated_at", ""),
-                    "errors": [error] if error else [],
-                }
-        state = self._present_state(values, snapshot)
-        # Metadata is authoritative while a step is in flight (or terminal).
-        # The graph still points at the gate whose decision was just written,
-        # so presenting only the checkpoint made a dispatched step look like it
-        # was still waiting at the old gate.
-        meta_status = str(meta.get("status") or "")
-        if meta_status and (
-            meta_status == WorkflowStatus.RUNNING.value
-            or meta_status in _TERMINAL_STATUSES
-        ):
-            state["status"] = meta_status
-            if meta.get("current_step"):
-                state["current_step"] = str(meta["current_step"])
-        return state
+            error = str(meta.get("error") or "")
+            state = {
+                "run_id": run_id,
+                "status": meta.get("status", ""),
+                "current_step": meta.get("current_step", ""),
+                "created_at": meta.get("created_at", ""),
+                "updated_at": meta.get("updated_at", ""),
+                "errors": [error] if error else [],
+            }
+        else:
+            state = self._present_state(values, snapshot)
+            # Metadata is authoritative while a step is in flight (or
+            # terminal). The graph still points at the gate whose decision was
+            # just written, so presenting only the checkpoint made a dispatched
+            # step look like it was still waiting at the old gate.
+            meta_status = str(meta.get("status") or "")
+            if meta_status and (
+                meta_status == WorkflowStatus.RUNNING.value
+                or meta_status in _TERMINAL_STATUSES
+            ):
+                state["status"] = meta_status
+                if meta.get("current_step"):
+                    state["current_step"] = str(meta["current_step"])
+        logger.info(
+            "workflow snapshot %s: one metadata read + one checkpoint load in %.0f ms",
+            run_id,
+            (time.perf_counter() - started) * 1000,
+        )
+        return state, meta
 
     async def get_status(self, run_id: str) -> WorkflowSummary:
         """Get a summary of workflow status.
@@ -1252,8 +1358,19 @@ class WorkflowRunner:
         creation-time row. A fresh runner over the same store therefore lists
         runs it never started.
         """
+        started = time.perf_counter()
+        rows = self._merge_snapshot(self._list_metadata())
+        logger.info(
+            "workflow list: %d run(s) from one metadata query in %.0f ms",
+            len(rows),
+            (time.perf_counter() - started) * 1000,
+        )
+        return rows
+
+    def _merge_snapshot(self, metadata: list[dict]) -> list[dict]:
+        """Merge a raw metadata listing with this process's copies (no I/O)."""
         runs: dict[str, dict] = {}
-        for meta in self._list_metadata():
+        for meta in metadata:
             run_id = meta.get("run_id")
             if run_id:
                 runs[str(run_id)] = dict(meta)

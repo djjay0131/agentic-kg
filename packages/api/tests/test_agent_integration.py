@@ -58,17 +58,15 @@ def mock_runner():
         )
     )
     runner.get_last_error = MagicMock(return_value="")
-    runner.list_workflows = MagicMock(
-        return_value=[
-            {
-                "run_id": "test-run-001",
-                "status": "running",
-                "current_step": "ranking",
-                "created_at": "2025-01-01T00:00:00Z",
-                "updated_at": "2025-01-01T00:00:01Z",
-            }
-        ]
-    )
+    _list_row = {
+        "run_id": "test-run-001",
+        "status": "running",
+        "current_step": "ranking",
+        "created_at": "2025-01-01T00:00:00Z",
+        "updated_at": "2025-01-01T00:00:01Z",
+    }
+    runner.list_workflows = MagicMock(return_value=[_list_row])
+    runner.sweep_and_list_workflows = AsyncMock(return_value=[_list_row])
     runner.get_state = AsyncMock(
         return_value={
             "run_id": "test-run-001",
@@ -84,6 +82,18 @@ def mock_runner():
             "messages": [],
             "errors": [],
         }
+    )
+    runner.get_workflow_snapshot = AsyncMock(
+        return_value=(
+            runner.get_state.return_value,
+            {
+                "run_id": "test-run-001",
+                "created_at": "2025-01-01T00:00:00Z",
+                "updated_at": "2025-01-01T00:00:01Z",
+                "step_started_at": "2025-01-01T00:00:01Z",
+                "error": "",
+            },
+        )
     )
     runner.resume_workflow = AsyncMock(
         return_value={
@@ -177,7 +187,14 @@ class TestGetWorkflow:
     def test_get_workflow_includes_metadata_failure_message(
         self, client_with_runner, mock_runner
     ):
-        mock_runner.get_last_error.return_value = "OpenAI extraction failed: model not found"
+        state, metadata = mock_runner.get_workflow_snapshot.return_value
+        mock_runner.get_workflow_snapshot.return_value = (
+            state,
+            {
+                **metadata,
+                "error": "OpenAI extraction failed: model not found",
+            },
+        )
         resp = client_with_runner.get("/api/agents/workflows/test-run-001")
         assert resp.status_code == 200
         assert resp.json()["errors"] == [
@@ -185,14 +202,14 @@ class TestGetWorkflow:
         ]
 
     def test_get_workflow_not_found(self, client_with_runner, mock_runner):
-        mock_runner.get_state.side_effect = KeyError("not found")
+        mock_runner.get_workflow_snapshot.side_effect = KeyError("not found")
         resp = client_with_runner.get("/api/agents/workflows/nonexistent")
         assert resp.status_code == 404
 
     def test_get_workflow_internal_error_is_500(self, client_with_runner, mock_runner):
         """A non-KeyError failure is a genuine server fault, not a missing
         workflow — it must not be masked as 404 (issue #76)."""
-        mock_runner.get_state.side_effect = RuntimeError("boom")
+        mock_runner.get_workflow_snapshot.side_effect = RuntimeError("boom")
         resp = client_with_runner.get("/api/agents/workflows/test-run-001")
         assert resp.status_code == 500
 
