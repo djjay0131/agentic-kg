@@ -94,9 +94,13 @@ class TestExperimentImage:
         dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
         assert "USER experiment" in dockerfile
         assert "numpy" in dockerfile and "scikit-learn" in dockerfile
+        # Only the two standalone scripts are copied out of the application
+        # package: the runner and the output-contract helper.
+        assert "agentic_kg/agents/experiment_io.py" in dockerfile
+        assert "ENV PYTHONPATH=/app" in dockerfile
         assert "agentic_kg" not in dockerfile.replace(
             "agentic_kg/agents/experiment_runner.py", ""
-        )
+        ).replace("agentic_kg/agents/experiment_io.py", "")
         instructions = "\n".join(
             line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")
         )

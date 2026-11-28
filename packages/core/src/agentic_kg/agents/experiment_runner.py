@@ -52,6 +52,15 @@ _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _LAST_LOG = ""
 
 
+def _pythonpath() -> str:
+    """``/app`` (where ``experiment_io`` lives) plus any inherited path."""
+    parts = ["/app"]
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        parts.extend(part for part in inherited.split(os.pathsep) if part)
+    return os.pathsep.join(dict.fromkeys(parts))
+
+
 def _log(message: str) -> None:
     """Write one diagnostic line to stderr immediately (Cloud Logging captures it)."""
     global _LAST_LOG
@@ -415,6 +424,9 @@ def _run(store: Any, script_uri: str, prefix: str) -> int:
         **os.environ,
         "EXPERIMENT_INPUT_DIR": str(input_dir),
         "PYTHONDONTWRITEBYTECODE": "1",
+        # The image copies the output-contract helper to /app. Keep it
+        # importable even if the image's ENV is missing (older image).
+        "PYTHONPATH": _pythonpath(),
     }
 
     _log(f"stage=exec script={script_path} timeout_s={timeout_s}")

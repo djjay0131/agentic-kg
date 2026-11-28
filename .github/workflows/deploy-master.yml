@@ -76,6 +76,7 @@ jobs:
               - 'docker/Dockerfile.job'
             experiment:
               - 'packages/core/src/agentic_kg/agents/experiment_runner.py'
+              - 'packages/core/src/agentic_kg/agents/experiment_io.py'
               - 'docker/Dockerfile.experiment'
 
   # Run full test suite

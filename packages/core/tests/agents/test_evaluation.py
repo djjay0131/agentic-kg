@@ -161,6 +161,62 @@ class TestEvaluationAgent:
 
         assert any("LLM error" in e for e in result["errors"])
 
+    @pytest.mark.asyncio
+    async def test_a_verdict_word_in_a_metric_does_not_crash_the_run(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal
+    ):
+        """The exact b1a39d65 payload: ``{"accuracy": "inconclusive"}``."""
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": "inconclusive"}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('x')")
+
+        result = await agent.run(state_with_proposal)
+
+        assert result["status"] != WorkflowStatus.FAILED.value
+        evaluation = result["evaluation_result"]
+        assert evaluation["execution_success"] is True
+        assert evaluation["failure_kind"] != "interpretation"
+        metric = next(
+            m for m in evaluation["metrics_results"] if m["name"] == "accuracy"
+        )
+        assert metric["value"] is None
+        assert "non-numeric" in metric["notes"]
+
+    @pytest.mark.asyncio
+    async def test_unexpected_interpretation_error_is_reviewable(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal, monkeypatch
+    ):
+        """Any post-execution error becomes an ``interpretation`` failure."""
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": 0.9}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('x')")
+
+        async def explode(*args, **kwargs):
+            raise TypeError("unexpected parser shape")
+
+        monkeypatch.setattr(agent, "_interpret_results", explode)
+
+        result = await agent.run(state_with_proposal)
+
+        assert result["status"] != WorkflowStatus.FAILED.value
+        evaluation = result["evaluation_result"]
+        assert evaluation["failure_kind"] == "interpretation"
+        assert evaluation["failure_category"] == "interpretation"
+        assert evaluation["retryable"] is True
+        assert evaluation["execution_output"] == '{"metrics": {"accuracy": 0.9}}'
+        assert any(
+            "could not interpret" in item.lower()
+            for item in evaluation["limitations"]
+        )
+
     def test_sandbox_lazy_init(self, mock_llm, mock_repo):
         """Sandbox is lazily initialized if not provided."""
         agent = EvaluationAgent(
