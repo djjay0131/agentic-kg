@@ -150,9 +150,26 @@ Return two fields:
 2. **code** — a self-contained Python script (<= 120 lines) that:
    - Simulates or implements a tractable version of the proposed methodology
    - Evaluates against the specified metrics
-   - Prints results as JSON to stdout: \
-{{"metrics": {{"metric_name": value, ...}}, "success": true/false}}
    - Finishes well within a 5-minute CPU budget
+   - Reports results through the sandbox helper at the very end:
+
+     from experiment_io import report
+     report(
+         metrics={{"accuracy": 0.62, "f1": 0.58}},  # name -> FINITE NUMBER only
+         verdict="promising",                     # optional: promising,
+                                                  # inconclusive, not_viable
+         notes=["what was simulated and what was not"],  # optional
+         artifacts={{"rows": 1000}},              # optional, JSON-serialisable
+     )
+
+   - ``metrics`` is the ONLY place a number belongs. Never put a verdict
+     string, a list, a dict or ``None`` in ``metrics``: a non-numeric value is
+     moved to ``notes`` by the helper, but it will not be treated as a metric.
+   - If the helper import fails, print the same JSON object yourself as the
+     last stdout line:
+     {{"metrics": {{"metric_name": 0.0}}, "verdict": "inconclusive",
+       "notes": ["..."]}}
+   - Do not print JSON anywhere else and do not print anything after it.
 
 Sandbox constraints (ADR-0009): no network access, no secrets or credentials,
 no filesystem writes outside the working directory, and no subprocesses.

@@ -166,6 +166,14 @@ def build_recommendation(
             action = "retry"
             category = f" [{failure_category}]" if failure_category else ""
             rationale = f"experiment infrastructure failed{category}; retry evaluation"
+        elif failure_kind == "interpretation":
+            # The experiment may have run, but its output could not be turned
+            # into a trustworthy result. It is neither a scientific verdict nor
+            # an infrastructure failure: the human may retry or reject.
+            action = "retry"
+            rationale = (
+                "experiment output could not be interpreted; retry or reject"
+            )
         else:
             action = "approve" if verdict == "promising" else "reject"
             rationale = f"evaluation verdict {verdict or 'unknown'}"

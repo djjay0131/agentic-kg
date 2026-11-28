@@ -263,45 +263,45 @@ async def start_workflow(request: StartWorkflowRequest) -> StartWorkflowResponse
 
 
 @router.get("/workflows", response_model=list[WorkflowStatusResponse])
-async def list_workflows() -> list[WorkflowStatusResponse]:
-    """List all tracked workflows.
+async def list_workflows(
+    tag: Optional[str] = None,
+    include_tagged: bool = False,
+) -> list[WorkflowStatusResponse]:
+    """List tracked workflows from run metadata only (one store query).
 
-    ``completed_steps`` is derived from the checkpoint state, not persisted
-    metadata alone, so a run started by a previous API version still reports
-    the same progress the detail page shows.
+    Deploy/e2e runs are tagged; they are hidden from the default list so a
+    deployment does not clutter a human's page. Pass ``include_tagged=true``
+    to show them, or ``tag=<name>`` to show exactly one suite's runs.
+
+    ``completed_steps``/``total_steps`` come from the persisted run metadata.
+    The old implementation called ``get_status`` per run, which reloaded each
+    run's checkpoint and re-ran the lease sweep - the 15-25 s list.
     """
+    import time
+
+    started = time.perf_counter()
     runner = _get_runner()
-    # A dead background execution cannot write its own failure; close expired
-    # leases before listing so the page shows ``failed`` instead of hanging.
-    try:
-        await runner.expire_stale_leases()
-    except Exception:  # noqa: BLE001 - a sweep failure must not break the list
-        logger.warning("could not expire stale workflow leases")
-    workflows = runner.list_workflows()
+    workflows = await runner.sweep_and_list_workflows()
     rows: list[WorkflowStatusResponse] = []
     for w in workflows:
-        run_id = w["run_id"]
-        total = w.get("total_steps", 7)
-        completed = w.get("completed_steps", 0)
-        try:
-            summary = await runner.get_status(run_id)
-        except Exception:  # noqa: BLE001 - listing still shows the metadata row
-            logger.warning("could not read status for workflow %s", run_id)
-        else:
-            total = summary.total_steps
-            completed = summary.completed_steps
+        row_tag = str(w.get("tag") or "")
+        if tag is not None:
+            if row_tag != tag:
+                continue
+        elif row_tag and not include_tagged:
+            continue
         rows.append(
             WorkflowStatusResponse(
-                run_id=run_id,
+                run_id=w["run_id"],
                 status=w.get("status", "unknown"),
                 current_step=w.get("current_step", ""),
                 created_at=w.get("created_at", ""),
                 updated_at=w.get("updated_at", ""),
                 step_started_at=w.get("step_started_at", ""),
                 lease_until=w.get("lease_until", ""),
-                tag=str(w.get("tag") or ""),
-                total_steps=total,
-                completed_steps=completed,
+                tag=row_tag,
+                total_steps=int(w.get("total_steps") or 7),
+                completed_steps=int(w.get("completed_steps") or 0),
                 error=w.get("error", ""),
                 execution_mode=w.get("execution_mode", ""),
                 dispatch_result=w.get("dispatch_result", ""),
@@ -312,20 +312,34 @@ async def list_workflows() -> list[WorkflowStatusResponse]:
                 heartbeat_at=w.get("heartbeat_at", ""),
             )
         )
+    logger.info(
+        "workflow list: %d visible row(s) in %.0f ms",
+        len(rows),
+        (time.perf_counter() - started) * 1000,
+    )
     return rows
 
 
 @router.get("/workflows/{run_id}", response_model=WorkflowStateResponse)
 async def get_workflow(run_id: str) -> WorkflowStateResponse:
-    """Get the full state of a workflow.
+    """Get the full state of a workflow with one checkpoint load.
 
     Returns 404 for an unknown run id. This is what issue #76 was about: the
     runner used to resolve an unknown id to an empty state, so this endpoint
     answered 200 and callers could not tell "missing" from "present".
     """
+    import time
+
+    started = time.perf_counter()
     runner = _get_runner()
+    # Close a dead worker before presenting state. Metadata-only; the detail
+    # read below is the single checkpoint load.
     try:
-        state = await runner.get_state(run_id)
+        await runner.expire_stale_leases()
+    except Exception:  # noqa: BLE001 - a sweep failure must not break detail
+        logger.warning("could not expire stale workflow leases")
+    try:
+        state, meta = await runner.get_workflow_snapshot(run_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Workflow {run_id} not found")
     except Exception as e:
@@ -335,12 +349,11 @@ async def get_workflow(run_id: str) -> WorkflowStateResponse:
     errors = list(state.get("errors", []))
     # A failure recorded before the first checkpoint lives only in the
     # runner's metadata; surface it here so the detail page shows the reason.
-    last_error = runner.get_last_error(run_id)
+    last_error = str(meta.get("error") or "")
     if last_error and last_error not in errors:
         errors.append(last_error)
-    meta = runner.get_run_metadata(run_id)
     pending_gate = _pending_gate(state)
-    return WorkflowStateResponse(
+    response = WorkflowStateResponse(
         run_id=state.get("run_id", run_id),
         status=state.get("status") or "unknown",
         current_step=state.get("current_step", ""),
@@ -367,6 +380,12 @@ async def get_workflow(run_id: str) -> WorkflowStateResponse:
         heartbeat_at=str(meta.get("heartbeat_at") or ""),
         lease_until=str(meta.get("lease_until") or ""),
     )
+    logger.info(
+        "workflow detail %s: one checkpoint load in %.0f ms",
+        run_id,
+        (time.perf_counter() - started) * 1000,
+    )
+    return response
 
 
 @router.post(

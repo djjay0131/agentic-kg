@@ -64,15 +64,18 @@ class CheckRun:
         prefix = args[0].rsplit("/", 1)[0]
         if self.status != "running":
             exit_code = 0 if self.status == "success" else 1
-            self.store.objects[f"{prefix}/stdout.txt"] = (
-                b'{"metrics": {"sandbox_check": 1}}'
+            # The real check script prints a mixed numeric/non-numeric metrics
+            # object; the reading side must preserve both without error.
+            payload = (
+                b'{"metrics": {"sandbox_check": 1, '
+                b'"mixed_text_metric": "inconclusive"}, '
+                b'"verdict": "inconclusive", "notes": ["mixed"]}'
             )
+            self.store.objects[f"{prefix}/stdout.txt"] = payload
             self.store.objects[f"{prefix}/stderr.txt"] = (
                 b"" if exit_code == 0 else b"boom"
             )
-            self.store.objects[f"{prefix}/metrics.json"] = (
-                b'{"metrics": {"sandbox_check": 1}}'
-            )
+            self.store.objects[f"{prefix}/metrics.json"] = payload
             self.store.objects[f"{prefix}/result.json"] = json.dumps(
                 {"exit_code": exit_code, "timed_out": False}
             ).encode()
@@ -135,6 +138,9 @@ def test_success_uploads_runs_polls_reads_back_and_cleans_up():
     assert report.category == "ok"
     assert report.exit_code == 0
     assert "sandbox_check" in report.stdout
+    # The mixed metrics object is interpreted: one numeric, one text metric.
+    assert report.metrics["sandbox_check"] == 1.0
+    assert "mixed_text_metric" in report.text_metrics
     assert report.result_uri.endswith(report.experiment_id)
     assert report.cleanup.startswith("deleted 6 object(s)")
     assert store.objects == {}

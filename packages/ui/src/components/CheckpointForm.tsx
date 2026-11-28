@@ -179,6 +179,9 @@ function ReviewEvaluationSummary({
   const limitations = Array.isArray(evaluation.limitations)
     ? (evaluation.limitations as unknown[]).map(String)
     : [];
+  const observations = Array.isArray(evaluation.observations)
+    ? (evaluation.observations as unknown[]).map(String)
+    : [];
 
   return (
     <div className="bg-white rounded border p-4 mb-4 space-y-3 text-sm">
@@ -257,6 +260,7 @@ function ReviewEvaluationSummary({
                 <th className="py-1">Value</th>
                 <th className="py-1">Baseline</th>
                 <th className="py-1">Improvement</th>
+                <th className="py-1">Notes</th>
               </tr>
             </thead>
             <tbody>
@@ -266,10 +270,28 @@ function ReviewEvaluationSummary({
                   <td className="py-1">{formatMetric(metric.value)}</td>
                   <td className="py-1">{formatMetric(metric.baseline_value)}</td>
                   <td className="py-1">{formatMetric(metric.improvement)}</td>
+                  <td className="py-1 text-gray-500 break-words">
+                    {metric.notes || ''}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {observations.length > 0 && (
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+            Observations
+          </p>
+          <ul className="list-disc list-inside text-gray-800 space-y-1">
+            {observations.map((observation, index) => (
+              <li key={index} className="whitespace-pre-wrap break-words">
+                {observation}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 

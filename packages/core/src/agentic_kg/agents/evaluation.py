@@ -11,6 +11,10 @@ import asyncio
 import logging
 
 from agentic_kg.agents.base import BaseAgent
+from agentic_kg.agents.experiment_output import (
+    ExperimentOutput,
+    parse_experiment_output,
+)
 from agentic_kg.agents.prompts import (
     EVALUATION_CODE_PROMPT,
     EVALUATION_SYSTEM_PROMPT,
@@ -128,15 +132,30 @@ class EvaluationAgent(BaseAgent):
                 f"(exit code {sandbox_result.exit_code})",
             )
 
-            # Step 3: Interpret results with LLM
-            eval_result = await self._interpret_results(
-                proposal,
-                sandbox_result,
-                context,
-                code=code,
-                plan=plan,
-            )
-            self._attach_provenance(eval_result, proposal, context, state=state)
+            # Step 3: Interpret results. Nothing the script printed may crash
+            # the run: any interpretation error becomes a reviewable
+            # ``interpretation`` failure at the review_evaluation gate.
+            try:
+                eval_result = await self._interpret_results(
+                    proposal,
+                    sandbox_result,
+                    context,
+                    code=code,
+                    plan=plan,
+                )
+                self._attach_provenance(
+                    eval_result, proposal, context, state=state
+                )
+            except Exception as exc:  # noqa: BLE001 - surfaced at the gate
+                logger.error("Could not interpret experiment output: %s", exc)
+                eval_result = self._interpretation_failure(
+                    proposal, sandbox_result, code=code, plan=plan, exc=exc
+                )
+                state = add_message(
+                    state,
+                    self.name,
+                    f"Interpretation failed: {type(exc).__name__}: {exc}",
+                )
             state = add_message(state, self.name, f"Verdict: {eval_result.verdict}")
 
             return {
@@ -149,6 +168,54 @@ class EvaluationAgent(BaseAgent):
             logger.error(f"Evaluation failed: {e}")
             state = add_message(state, self.name, f"Error: {e}")
             return add_error(state, str(e))
+
+    def _interpretation_failure(
+        self,
+        proposal: ContinuationProposal,
+        sandbox_result: SandboxResult,
+        *,
+        code: str,
+        plan: str,
+        exc: BaseException,
+    ) -> EvaluationResult:
+        """A reviewable result for output the agent could not interpret.
+
+        The experiment may have run, but the result is not trustworthy, so it
+        is neither a scientific verdict nor an infrastructure failure. The raw
+        stdout/stderr excerpt travels with it so a human can decide to retry or
+        reject at the gate instead of the whole run turning ``failed``.
+        """
+        provenance = ExecutionProvenance(
+            backend=sandbox_result.backend,
+            experiment_id=sandbox_result.experiment_id,
+            result_uri=sandbox_result.result_uri,
+            code_hash=sandbox_result.code_hash,
+            image_digest=sandbox_result.image_digest,
+            started_at=sandbox_result.started_at,
+            finished_at=sandbox_result.finished_at,
+        )
+        return EvaluationResult(
+            proposal_id=proposal.problem_id,
+            feasibility_score=0.0,
+            plan=plan,
+            code_generated=code[:5000],
+            execution_output=sandbox_result.stdout[:5000],
+            execution_stderr=sandbox_result.stderr[:5000],
+            execution_exit_code=sandbox_result.exit_code,
+            execution_success=sandbox_result.success,
+            failure_kind="interpretation",
+            failure_category="interpretation",
+            retryable=True,
+            metrics_results=[],
+            limitations=[
+                "Could not interpret the experiment output: "
+                f"{type(exc).__name__}: {_limitation_excerpt(str(exc))}",
+                "The result is not trustworthy as a scientific verdict; "
+                "retry evaluation or reject the proposal.",
+            ],
+            verdict="inconclusive",
+            execution_provenance=provenance,
+        )
 
     def _attach_provenance(self, eval_result, proposal, context, *, state) -> None:
         run_id = state.get("run_id") or ""
@@ -282,31 +349,20 @@ class EvaluationAgent(BaseAgent):
         code: str = "",
         plan: str = "",
     ) -> EvaluationResult:
-        """Use LLM to interpret sandbox results and produce final evaluation."""
-        metrics_data = sandbox_result.parse_metrics()
-        metrics_results = []
+        """Turn the sandbox output into a reviewable evaluation result.
 
-        if metrics_data.get("metrics"):
-            for name, value in metrics_data["metrics"].items():
-                # Try to find baseline for this metric
-                baseline = None
-                for m in context.metrics:
-                    if m.name.lower() == name.lower():
-                        baseline = m.baseline_value
-                        break
-
-                improvement = None
-                if baseline and value and baseline != 0:
-                    improvement = (value - baseline) / abs(baseline)
-
-                metrics_results.append(
-                    MetricResult(
-                        name=name,
-                        value=value,
-                        baseline_value=baseline,
-                        improvement=improvement,
-                    )
-                )
+        Parsing is tolerant (see :mod:`agentic_kg.agents.experiment_output`):
+        non-numeric metric values are preserved as text observations, malformed
+        JSON is noted, and no input raises. The whole call is additionally
+        guarded by :meth:`run`, which turns any unexpected error into an
+        ``interpretation`` failure at the gate.
+        """
+        output = parse_experiment_output(
+            sandbox_result.stdout,
+            sandbox_result.metrics,
+            stderr=sandbox_result.stderr,
+        )
+        metrics_results = self._metric_results(output, context)
 
         # Determine verdict based on execution. An infrastructure failure is not
         # a scientific result: the experiment never ran, so it must not be
@@ -329,6 +385,12 @@ class EvaluationAgent(BaseAgent):
             verdict = "inconclusive"
             feasibility = 0.5
 
+        # The script may state its own verdict. Honour it only when the
+        # experiment actually ran; a failed execution is never a scientific
+        # "promising". An unrecognised label is a parse note, not a crash.
+        if failure_kind == "" and not sandbox_result.timed_out and output.verdict:
+            verdict = output.verdict
+
         limitations = []
         if failure_kind == "infrastructure":
             category = f" [{failure_category}]" if failure_category else ""
@@ -347,8 +409,10 @@ class EvaluationAgent(BaseAgent):
                 limitations.append(
                     f"Execution error: {_limitation_excerpt(sandbox_result.stderr)}"
                 )
-        if not metrics_data:
+        if not output.has_metrics:
             limitations.append("No structured metrics output produced")
+        for note in output.parse_notes:
+            limitations.append(f"Output parsing: {note}")
 
         provenance = ExecutionProvenance(
             backend=sandbox_result.backend,
@@ -374,7 +438,49 @@ class EvaluationAgent(BaseAgent):
             failure_category=failure_category,
             retryable=failure_kind == "infrastructure",
             metrics_results=metrics_results,
+            observations=output.observations,
+            parse_notes=output.parse_notes,
             limitations=limitations,
             verdict=verdict,
             execution_provenance=provenance,
         )
+
+    @staticmethod
+    def _metric_results(
+        output: ExperimentOutput, context
+    ) -> list[MetricResult]:
+        """Build one ``MetricResult`` per numeric or text metric, never raising."""
+        results: list[MetricResult] = []
+        for name, value in output.metrics.items():
+            baseline = EvaluationAgent._baseline_for(name, context)
+            improvement = None
+            if baseline is not None and baseline != 0:
+                try:
+                    improvement = (value - baseline) / abs(baseline)
+                except (TypeError, ZeroDivisionError, OverflowError):
+                    improvement = None
+            results.append(
+                MetricResult(
+                    name=name,
+                    value=value,
+                    baseline_value=baseline,
+                    improvement=improvement,
+                )
+            )
+        for name, text in output.text_metrics.items():
+            results.append(
+                MetricResult(
+                    name=name,
+                    value=None,
+                    baseline_value=EvaluationAgent._baseline_for(name, context),
+                    notes=f"non-numeric value: {text}",
+                )
+            )
+        return results
+
+    @staticmethod
+    def _baseline_for(name: str, context) -> float | None:
+        for metric in getattr(context, "metrics", []) or []:
+            if str(metric.name).lower() == str(name).lower():
+                return metric.baseline_value
+        return None

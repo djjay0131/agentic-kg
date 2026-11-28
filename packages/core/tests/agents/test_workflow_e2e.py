@@ -790,6 +790,98 @@ async def test_sandbox_failures_reach_the_review_evaluation_gate(e2e, mode):
         assert result["verdict"] == "inconclusive"
 
 
+class _PayloadSandbox:
+    """Returns one adversarial stdout payload, as a generated script might."""
+
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+
+    def execute(self, code: str, **_: Any) -> SandboxResult:
+        return SandboxResult(
+            success=True,
+            stdout=self.stdout,
+            stderr="",
+            exit_code=0,
+            backend="cloudrun_job",
+            experiment_id="exp-adversarial",
+        )
+
+
+#: The exact shape from run b1a39d65: a metric whose value is a verdict word,
+#: plus no JSON, truncated JSON, non-finite numbers and a 2 MB stdout.
+_ADVERSARIAL_PAYLOADS = {
+    "verdict_word": '{"metrics": {"accuracy": "inconclusive"}}',
+    "no_json": "training log line one\ntraining log line two\n",
+    "truncated": '{"metrics": {"accuracy": 0.9',
+    "non_finite": '{"metrics": {"accuracy": NaN, "loss": Infinity}}',
+    "huge": ("x" * 2_000_000) + '\n{"metrics": {"accuracy": 0.9}}',
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", sorted(_ADVERSARIAL_PAYLOADS))
+async def test_adversarial_sandbox_output_still_reaches_review(e2e, payload):
+    """Nothing a script prints may turn the run into ``failed``.
+
+    Each payload must produce an ``EvaluationResult`` at the review gate. The
+    verdict-word payload is the exact class of failure from the 2026-11-28
+    run: the word is preserved as a text metric, never fed to a float field.
+    """
+    runner = _build_runner(
+        e2e["llm"],
+        InMemoryCheckpointStore(),
+        outputs=InMemoryAgentOutputStore(),
+        repo=e2e["repo"],
+        sandbox=_PayloadSandbox(_ADVERSARIAL_PAYLOADS[payload]),
+    )
+
+    run_id = await runner.start_workflow(max_problems=20)
+    await runner.resume_workflow(
+        run_id,
+        CheckpointType.SELECT_PROBLEM,
+        CheckpointDecision.APPROVE,
+        edited_data={"problem_id": "p0"},
+    )
+    state = await runner.resume_workflow(
+        run_id,
+        CheckpointType.APPROVE_PROPOSAL,
+        CheckpointDecision.APPROVE,
+    )
+
+    assert state["status"] == WorkflowStatus.WAITING_CHECKPOINT.value, payload
+    assert state["current_step"] == CheckpointType.REVIEW_EVALUATION.value, payload
+    result = state["evaluation_result"]
+    assert result is not None
+    assert result["execution_success"] is True
+    assert result["failure_kind"] != "interpretation", payload
+
+    if payload == "verdict_word":
+        text = [
+            metric
+            for metric in result["metrics_results"]
+            if metric["name"] == "accuracy"
+        ]
+        assert text, result["metrics_results"]
+        assert text[0]["value"] is None
+        assert "non-numeric" in text[0]["notes"]
+    if payload in {"no_json", "truncated"}:
+        assert result["metrics_results"] == []
+        assert result["verdict"] == "inconclusive"
+        assert "No structured metrics output produced" in result["limitations"]
+    if payload in {"non_finite"}:
+        names = {m["name"] for m in result["metrics_results"]}
+        assert {"accuracy", "loss"} <= names
+        assert all(
+            m["value"] is None for m in result["metrics_results"]
+            if m["name"] in {"accuracy", "loss"}
+        )
+    if payload == "huge":
+        numeric = [
+            m for m in result["metrics_results"] if m["name"] == "accuracy"
+        ]
+        assert numeric and numeric[0]["value"] == 0.9
+
+
 class _FlakySandbox:
     """Fails the first execution with an infrastructure error, then succeeds."""
 

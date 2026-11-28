@@ -16,13 +16,14 @@ import socket
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 from agentic_kg.agents.config import SandboxConfig, get_agent_config
+from agentic_kg.agents.experiment_output import parse_experiment_output
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +35,22 @@ _GS_SCHEME = "gs://"
 #: Private Google Access path, which the application VPC does not provide here.
 _DEFAULT_GCS_ENDPOINT = "https://storage.googleapis.com"
 
-#: A tiny script the deploy-time sandbox check executes end to end.
+#: A tiny script the deploy-time sandbox check executes end to end. It prints
+#: a mixed numeric/non-numeric metrics object (a word where a metric belongs)
+#: and, when the image provides it, exercises ``experiment_io.report``. The
+#: check asserts the tolerant parser turns that into a result without error.
 _SANDBOX_CHECK_SCRIPT = (
     "import json\n"
-    "print(json.dumps({'metrics': {'sandbox_check': 1}}))\n"
+    "payload = {'metrics': {'sandbox_check': 1, "
+    "'mixed_text_metric': 'inconclusive'}, "
+    "'verdict': 'inconclusive', 'notes': ['sandbox-check mixed metrics']}\n"
+    "try:\n"
+    "    from experiment_io import report\n"
+    "    report(metrics={'helper_metric': 0.5}, verdict='inconclusive', "
+    "notes=['experiment_io helper present'])\n"
+    "except Exception:\n"
+    "    pass\n"
+    "print(json.dumps(payload))\n"
 )
 
 #: Extra time the API polls past the per-run budget. The Job's own platform
@@ -161,18 +174,22 @@ class SandboxResult:
     backend: Optional[str] = None
 
     def parse_metrics(self) -> dict:
-        """Try to parse JSON metrics from stdout."""
+        """Try to parse metrics from stdout without ever raising.
+
+        Extra text around the JSON, several JSON lines, non-numeric metric
+        values and malformed/absent JSON are all handled by the tolerant
+        parser. This keeps the historical raw-object shape; the evaluator
+        parses stdout itself for the authoritative interpretation.
+        """
         if self.metrics:
             return self.metrics
-        for line in reversed(self.stdout.strip().splitlines()):
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    data = json.loads(line)
-                    self.metrics = data
-                    return data
-                except json.JSONDecodeError:
-                    continue
+        output = parse_experiment_output(self.stdout)
+        # Keep the historical raw-object shape for callers that only want the
+        # JSON the script printed. The evaluator parses stdout itself, so this
+        # helper is not the interpretation path.
+        if output.raw:
+            self.metrics = dict(output.raw)
+            return self.metrics
         return {}
 
 
@@ -293,7 +310,11 @@ class DockerSandbox:
                 image=self.config.image,
                 command=f"/bin/sh -c '{setup_script}python /tmp/script.py'",
                 volumes=volumes,
-                environment={"EXPERIMENT_INPUT_DIR": "/mnt/inputs"},
+                environment={
+                    "EXPERIMENT_INPUT_DIR": "/mnt/inputs",
+                    # ``experiment_io.report`` lives beside the runner in /app.
+                    "PYTHONPATH": "/app",
+                },
                 network_disabled=self.config.network_disabled,
                 mem_limit=memory,
                 cpu_quota=int(self.config.cpu_limit * 100000),
@@ -1228,6 +1249,11 @@ class SandboxCheckReport:
     stdout: str = ""
     stderr: str = ""
     cleanup: str = "not attempted"
+    #: The tolerant interpretation of the check script's mixed output.
+    metrics: dict[str, float] = field(default_factory=dict)
+    text_metrics: dict[str, str] = field(default_factory=dict)
+    observations: list[str] = field(default_factory=list)
+    parse_notes: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1243,6 +1269,10 @@ class SandboxCheckReport:
             "stdout": self.stdout,
             "stderr": self.stderr,
             "cleanup": self.cleanup,
+            "metrics": self.metrics,
+            "text_metrics": self.text_metrics,
+            "observations": self.observations,
+            "parse_notes": self.parse_notes,
         }
 
 
@@ -1421,15 +1451,42 @@ def run_sandbox_check(
     report.stdout = stdout[: config.max_output_chars]
     report.stderr = stderr[: config.max_output_chars]
     report.exit_code = exit_code
+    interpreted = parse_experiment_output(
+        stdout, job_result.get("metrics"), stderr=stderr
+    )
+    report.metrics = dict(interpreted.metrics)
+    report.text_metrics = dict(interpreted.text_metrics)
+    report.observations = list(interpreted.observations)
+    report.parse_notes = list(interpreted.parse_notes)
     report.cleanup = _cleanup_objects(store, result_uri)
 
     completed = execution_succeeded(execution) or bool(
         execution.get(_OBJECT_COMPLETE_KEY)
     )
     if completed and exit_code == 0 and not runner_error:
+        # The check script deliberately prints one numeric metric and one word
+        # where a metric belongs. If either is lost or raises, the reading side
+        # of the output contract has regressed.
+        if not interpreted.metrics:
+            report.category = "interpretation"
+            report.message = (
+                "experiment output produced no numeric metric; the tolerant "
+                f"parser notes: {interpreted.parse_notes}"
+            )
+            return report
+        if not interpreted.text_metrics:
+            report.category = "interpretation"
+            report.message = (
+                "the tolerant parser did not preserve the check's non-numeric "
+                "metric value"
+            )
+            return report
         report.ok = True
         report.category = "ok"
-        report.message = "upload, experiment Job execution, poll and read-back succeeded"
+        report.message = (
+            "upload, experiment Job execution, poll, read-back and tolerant "
+            "interpretation succeeded"
+        )
         return report
 
     if runner_error:

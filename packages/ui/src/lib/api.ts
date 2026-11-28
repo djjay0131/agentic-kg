@@ -673,7 +673,13 @@ export const api = {
       body: JSON.stringify(params || {}),
     }),
 
-  listWorkflows: () => fetchAPI<WorkflowStatus[]>('/api/agents/workflows'),
+  listWorkflows: (params?: { include_tagged?: boolean; tag?: string }) => {
+    const query = new URLSearchParams();
+    if (params?.include_tagged) query.set('include_tagged', 'true');
+    if (params?.tag) query.set('tag', params.tag);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return fetchAPI<WorkflowStatus[]>(`/api/agents/workflows${suffix}`);
+  },
 
   getWorkflow: (runId: string) => fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}`),
 

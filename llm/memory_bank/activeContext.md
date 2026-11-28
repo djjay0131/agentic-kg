@@ -7,6 +7,43 @@ Last updated: 2026-11-28
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Tolerant experiment output + workflow list/detail performance (2026-11-28, T70)
+
+`fix/tolerant-experiment-output` fixes the run after #173 that reached
+`review_evaluation` with no evaluation result and then failed: the generated
+script printed `{"metrics": {"accuracy": "inconclusive"}}`, and
+`_interpret_results` fed the word into `MetricResult(value: float)`.
+
+- **Reading is tolerant.** `agents/experiment_output.py` scans stdout and the
+  backend's `metrics.json` for any complete JSON object (extra text, several
+  lines, truncated/malformed JSON, non-UTF-8 bytes, 2 MB output). Finite
+  numbers, numeric strings and bools become metrics; lists, dicts, null,
+  words and `NaN`/`Infinity` are preserved as text metrics/observations with
+  `parse_notes`. Nothing raises.
+- **Writing has a contract.** `agents/experiment_io.report(metrics=...)`
+  prints one JSON object and moves non-numeric metric values into `notes`;
+  the experiment image copies it to `/app` (`PYTHONPATH=/app`) and the code
+  prompt asks the script to call it.
+- **No interpretation crash.** `EvaluationAgent.run` wraps interpretation and
+  provenance; any error becomes `EvaluationResult(failure_kind=
+  "interpretation", retryable=True)` at the review gate, with the raw
+  stdout/stderr excerpt, and `build_recommendation` offers `retry`.
+- **Schema audit.** `MetricResult` (script output) routes a word to `notes`;
+  `RankedProblem`/`RankedProblemScore`/`ContinuationProposal`/
+  `EvaluationResult` coerce numeric strings/bools and default a non-numeric
+  value instead of raising. Out-of-range *numbers* still fail validation.
+- **List/detail cost.** `GET /api/agents/workflows` now uses one metadata
+  query (`sweep_and_list_workflows`), not `get_status` per run; the detail
+  endpoint does one checkpoint load (`get_workflow_snapshot`). The lease and
+  dispatch sweeps read one metadata snapshot, and both endpoints log timing.
+  A test bounds store calls per request.
+- **Tagged runs.** The default list hides runs with a `tag` (deploy/e2e);
+  `include_tagged=true` shows them and `tag=<name>` filters one suite. The UI
+  has a "Show test runs" toggle.
+- **Deploy.** Changes to `experiment_io.py` trigger the experiment image
+  build; `sandbox-check` prints mixed numeric/non-numeric metrics and asserts
+  the tolerant parser preserves both.
+
 ## Finished-execution detection, object-store completion, verdict on every path (2026-11-28, T69)
 
 `fix/execution-terminal-detection` fixes the deploy after #172: the experiment

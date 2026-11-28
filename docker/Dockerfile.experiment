@@ -27,6 +27,11 @@ RUN groupadd --gid 10001 experiment \
 
 WORKDIR /app
 COPY packages/core/src/agentic_kg/agents/experiment_runner.py /app/experiment_runner.py
+# The writer side of the output contract: a generated script may call
+# ``from experiment_io import report``. PYTHONPATH puts /app on the path for a
+# script executed from any working directory.
+COPY packages/core/src/agentic_kg/agents/experiment_io.py /app/experiment_io.py
+ENV PYTHONPATH=/app
 RUN chown -R experiment:experiment /app
 
 USER experiment

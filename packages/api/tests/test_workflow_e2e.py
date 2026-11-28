@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 
 import httpx
@@ -330,6 +331,32 @@ class _FailedSandbox:
             exit_code=1,
             backend="cloudrun_job",
         )
+
+
+class _PayloadSandbox:
+    """Returns one adversarial stdout payload, as a generated script might."""
+
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+
+    def execute(self, code: str, **_: Any) -> SandboxResult:
+        return SandboxResult(
+            success=True,
+            stdout=self.stdout,
+            stderr="",
+            exit_code=0,
+            backend="cloudrun_job",
+            experiment_id="exp-api-adversarial",
+        )
+
+
+_ADVERSARIAL_PAYLOADS = {
+    "verdict_word": '{"metrics": {"accuracy": "inconclusive"}}',
+    "no_json": "training log line one\ntraining log line two\n",
+    "truncated": '{"metrics": {"accuracy": 0.9',
+    "non_finite": '{"metrics": {"accuracy": NaN, "loss": Infinity}}',
+    "huge": ("x" * 2_000_000) + '\n{"metrics": {"accuracy": 0.9}}',
+}
 
 
 class _FlakySandbox:
@@ -737,6 +764,55 @@ def test_sandbox_failures_are_reviewable_through_the_api(harness, mode):
         assert result["verdict"] == "inconclusive"
 
 
+@pytest.mark.parametrize("payload", sorted(_ADVERSARIAL_PAYLOADS))
+def test_adversarial_sandbox_output_is_reviewable_through_the_api(harness, payload):
+    """No script output may turn the API run into ``failed`` (2026-11-28 bug)."""
+    client: TestClient = harness["client"]
+    runner = _build_runner(
+        harness["llm"],
+        harness["store"],
+        outputs=harness["outputs"],
+        sandbox=_PayloadSandbox(_ADVERSARIAL_PAYLOADS[payload]),
+    )
+    agents.set_workflow_runner(runner)
+
+    run_id = _start(client, max_problems=20)
+    first = client.post(
+        f"/api/agents/workflows/{run_id}/checkpoints/select_problem",
+        json={
+            "decision": "approve",
+            "feedback": "go",
+            "edited_data": {"problem_id": "p0"},
+        },
+    )
+    assert first.status_code == 202, first.text
+
+    second = client.post(
+        f"/api/agents/workflows/{run_id}/checkpoints/approve_proposal",
+        json={"decision": "approve", "feedback": "run it"},
+    )
+    assert second.status_code == 202, second.text
+    body = client.get(f"/api/agents/workflows/{run_id}").json()
+    assert body["status"] == WorkflowStatus.WAITING_CHECKPOINT.value, payload
+    assert body["current_step"] == "review_evaluation", payload
+    result = body["evaluation_result"]
+    assert result is not None
+    assert result["execution_success"] is True
+    assert result["failure_kind"] != "interpretation", payload
+
+    if payload == "verdict_word":
+        metric = next(
+            m for m in result["metrics_results"] if m["name"] == "accuracy"
+        )
+        assert metric["value"] is None
+        assert "non-numeric" in metric["notes"]
+    if payload == "huge":
+        metric = next(
+            m for m in result["metrics_results"] if m["name"] == "accuracy"
+        )
+        assert metric["value"] == 0.9
+
+
 def test_evaluation_retry_endpoint_reruns_only_evaluation(harness):
     """The Retry action re-runs evaluation from the approved proposal."""
     client: TestClient = harness["client"]
@@ -788,7 +864,6 @@ def test_evaluation_retry_endpoint_reruns_only_evaluation(harness):
 def test_retry_endpoint_refuses_a_scientific_result(harness):
     """A real experiment result is not silently re-run; only gate mismatch."""
     client: TestClient = harness["client"]
-    runner = harness["runner"]
 
     run_id = _start(client, max_problems=20)
     # Still at select_problem: retrying evaluation is a gate mismatch.
@@ -796,6 +871,73 @@ def test_retry_endpoint_refuses_a_scientific_result(harness):
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["requested_gate"] == "retry_evaluation"
     assert response.json()["detail"]["pending_gate"] == "select_problem"
+
+
+class _CountingStore:
+    """Delegates to a checkpoint store and counts every call by name."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.calls: Counter[str] = Counter()
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self.inner, name)
+        if not callable(attribute):
+            return attribute
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            self.calls[name] += 1
+            return attribute(*args, **kwargs)
+
+        return counted
+
+
+def test_list_and_detail_bound_their_store_calls(harness):
+    """The list is metadata-only; the detail does one checkpoint load.
+
+    This is the regression guard for the 15-25 s staging list: the endpoint
+    used to call ``get_status`` per run, and each call reloaded a checkpoint
+    and re-ran the lease sweep.
+    """
+    client: TestClient = harness["client"]
+    counting = _CountingStore(harness["store"])
+    runner = _build_runner(
+        harness["llm"], counting, outputs=harness["outputs"]
+    )
+    agents.set_workflow_runner(runner)
+
+    run_id = _start(client, max_problems=20)
+
+    counting.calls.clear()
+    listed = client.get("/api/agents/workflows")
+    assert listed.status_code == 200
+    assert [row["run_id"] for row in listed.json()] == [run_id]
+    assert counting.calls["list_runs"] == 1
+    assert counting.calls["load_run"] == 0
+    assert counting.calls["load_thread"] == 0
+    assert counting.calls["thread_revision"] == 0
+
+    counting.calls.clear()
+    detail = client.get(f"/api/agents/workflows/{run_id}")
+    assert detail.status_code == 200
+    assert counting.calls["list_runs"] <= 1
+    assert counting.calls["load_run"] <= 1
+    assert counting.calls["load_thread"] <= 1
+    assert counting.calls["thread_revision"] <= 2
+
+
+def test_list_hides_tagged_runs_unless_requested(harness):
+    """Deploy/e2e runs do not clutter the human list."""
+    client: TestClient = harness["client"]
+    run_id = _start(client, max_problems=20, tag="deploy-e2e-core")
+
+    assert client.get("/api/agents/workflows").json() == []
+    shown = client.get("/api/agents/workflows?include_tagged=true").json()
+    assert [row["run_id"] for row in shown] == [run_id]
+    filtered = client.get(
+        "/api/agents/workflows?tag=deploy-e2e-core"
+    ).json()
+    assert [row["run_id"] for row in filtered] == [run_id]
 
 
 class _FailingDispatcher:
