@@ -412,6 +412,42 @@ variable "experiment_job_timeout" {
   default     = 300
 }
 
+variable "experiment_tier1_enabled" {
+  description = "Create and wire the internal experiment broker (Tier 1). Default false; flipping it is the single reviewed apply that enables real-model experiments."
+  type        = bool
+  default     = false
+}
+
+variable "experiment_tier2_enabled" {
+  description = "Also expose curated read-only datasets (Tier 2). Requires experiment_tier1_enabled. Default false."
+  type        = bool
+  default     = false
+}
+
+variable "experiment_broker_min_instances" {
+  description = "Minimum broker Cloud Run instances (0 scales to zero between runs)."
+  type        = number
+  default     = 0
+}
+
+variable "experiment_broker_max_instances" {
+  description = "Maximum broker Cloud Run instances. The durable ledger keeps caps correct across instances."
+  type        = number
+  default     = 3
+}
+
+variable "experiment_broker_memory" {
+  description = "Memory limit for the broker service."
+  type        = string
+  default     = "512Mi"
+}
+
+variable "experiment_broker_cpu" {
+  description = "CPU limit for the broker service."
+  type        = string
+  default     = "1"
+}
+
 # Experiment tiers (ADR-0014) ---------------------------------------------------
 # Tier 0 stays the default. Tier 1 needs the broker token secret plus a network
 # path; Tier 2 also needs the curated datasets bucket. Every value is empty/false
