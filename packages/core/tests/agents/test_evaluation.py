@@ -243,8 +243,37 @@ class TestInterpretResults:
         )
 
     @pytest.mark.asyncio
-    async def test_metrics_with_improvement(self, agent, mock_llm, mock_sandbox, mock_problem):
-        """Metrics with improvement over baseline yield 'promising'."""
+    async def test_metrics_with_improvement(self, mock_llm, mock_repo, mock_sandbox, mock_problem):
+        """A Tier 1 run with a real modelled call may be 'promising'.
+
+        ADR-0014 caps a Tier 0 simulation at ``inconclusive``; this test grants
+        Tier 1 and injects the worker-side usage reader so the result is real
+        evidence. A separate test pins the Tier 0 cap.
+        """
+        from agentic_kg.agents.config import SandboxConfig
+
+        class _UsageClient:
+            def usage(self, token: str) -> dict:
+                return {
+                    "requests": 1,
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cost_usd": 0.001,
+                    "models": ["gpt-6.2-sol"],
+                    "caps": {},
+                }
+
+        config = SandboxConfig()
+        config.broker_url = "http://broker.test"
+        config.broker_token_secret = "test-secret"
+        config.allowed_models = ["gpt-6.2-sol", "text-embedding-3-small"]
+        agent = EvaluationAgent(
+            llm_client=mock_llm,
+            repository=mock_repo,
+            sandbox=mock_sandbox,
+            sandbox_config=config,
+            broker_client=_UsageClient(),
+        )
         # Add a metric baseline to the problem
         metric = SimpleNamespace(name="accuracy", baseline_value=0.85, description="")
         mock_problem.metrics = [metric]
@@ -275,6 +304,11 @@ class TestInterpretResults:
                 "rationale": "",
             },
             "proposal_approved": True,
+            "experiment_config": {
+                "tier": 1,
+                "models": ["gpt-6.2-sol", "text-embedding-3-small"],
+                "budget_usd": 0.1,
+            },
         }
 
         result = await agent.run(state)
@@ -284,3 +318,49 @@ class TestInterpretResults:
         assert eval_result["feasibility_score"] == 0.8
         assert len(eval_result["metrics_results"]) == 1
         assert eval_result["metrics_results"][0]["improvement"] is not None
+        assert eval_result["experiment"]["tier"] == 1
+        assert eval_result["experiment"]["real_evidence"] is True
+
+    @pytest.mark.asyncio
+    async def test_tier0_simulation_is_capped_at_inconclusive(
+        self, agent, mock_llm, mock_sandbox, mock_problem
+    ):
+        """ADR-0014: a Tier 0 simulation can never be 'promising'."""
+        metric = SimpleNamespace(name="accuracy", baseline_value=0.85, description="")
+        mock_problem.metrics = [metric]
+        mock_problem.datasets = []
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": 0.91}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('test')")
+
+        from agentic_kg.agents.state import create_initial_state
+
+        state = create_initial_state()
+        state = {
+            **state,
+            "selected_problem_id": "prob-1",
+            "proposal": {
+                "problem_id": "prob-1",
+                "title": "Test Proposal Title",
+                "methodology": "A methodology that is long enough here.",
+                "expected_outcome": "Better results expected",
+                "experimental_steps": [],
+                "required_resources": [],
+                "metrics_to_evaluate": [],
+                "confidence": 0.5,
+                "rationale": "",
+            },
+            "proposal_approved": True,
+            "experiment_config": {"tier": 0, "budget_usd": 0.0},
+        }
+
+        result = await agent.run(state)
+        eval_result = result["evaluation_result"]
+        assert eval_result["verdict"] == "inconclusive"
+        assert eval_result["experiment"]["tier"] == 0
+        assert eval_result["experiment"]["real_evidence"] is False
+        assert eval_result["experiment"]["tier_label"] == "simulation only"

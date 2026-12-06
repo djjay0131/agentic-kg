@@ -333,7 +333,7 @@ async def test_usd_cap_stops_before_a_second_workflow():
     assert len(cycle.workflow_runs) == 1
     assert cycle.budget.est_llm_usd == 0.05
     assert cycle.budget.stopped_by_budget is True
-    assert "est_llm_usd" in (cycle.note or "")
+    assert "cap" in (cycle.note or "")
 
 
 async def test_reconcile_closes_a_cycle_whose_workflows_finished():
@@ -684,6 +684,15 @@ def _evaluation_state(*, abstained: bool) -> dict:
             "verdict": "promising",
             "feasibility_score": 0.9,
             "provenance": {"abstained": abstained, "citations": []},
+            # ADR-0014: a real Tier 1 result, so the review gate may treat the
+            # verdict as evidence rather than a simulation.
+            "experiment": {
+                "tier": 1,
+                "tier_label": "real models (brokered)",
+                "real_evidence": True,
+                "models_used": ["gpt-6.2-sol"],
+                "usage": {"requests": 2, "cost_usd": 0.01},
+            },
         },
         "evaluation_approved": False,
         "synthesis_report": None,

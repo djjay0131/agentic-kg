@@ -144,6 +144,7 @@ class WorkflowRunner:
         graph_port: GraphPort | None = None,
         sandbox: ExecutionBackend | None = None,
         dispatcher: WorkflowDispatcher | None = None,
+        broker_client: Any | None = None,
     ) -> None:
         self._llm = llm_client
         self._repo = repository
@@ -164,6 +165,9 @@ class WorkflowRunner:
         self._output_store = output_store or InMemoryAgentOutputStore()
         self._sandbox = sandbox
         self._dispatcher = dispatcher
+        #: Optional worker-side broker usage reader (ADR-0014); tests inject a
+        #: direct BrokerService, production builds an HTTP client lazily.
+        self._broker_client = broker_client
         self._namespace = os.getenv("KGCS_CANONICAL_NAMESPACE", "canon")
 
         # ADR-0010: one port per runner, shared by the agents that read it.
@@ -222,6 +226,8 @@ class WorkflowRunner:
             max_tokens=self._config.evaluation.max_tokens,
             sandbox=self._sandbox
             or create_execution_backend(config=self._config.sandbox),
+            sandbox_config=self._config.sandbox,
+            broker_client=self._broker_client,
         )
         self._synthesis = SynthesisAgent(
             **common,

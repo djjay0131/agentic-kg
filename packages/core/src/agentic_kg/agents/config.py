@@ -125,6 +125,54 @@ class SandboxConfig:
     )
     max_output_chars: int = 50000
 
+    # --- Experiment tiers (ADR-0014) -------------------------------------
+    #: Tier 0 (simulation) is the default. A gate may request Tier 1/2; if the
+    #: infrastructure below is absent the evaluation degrades to Tier 0 and
+    #: records why.
+    default_tier: int = field(
+        default_factory=lambda: int(os.getenv("EXPERIMENT_DEFAULT_TIER", "0"))
+    )
+    #: Internal broker endpoint the worker mints against and the sandbox calls.
+    broker_url: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_BROKER_URL", "")
+    )
+    #: Audience of the experiment identity token the sandbox presents.
+    broker_audience: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_BROKER_AUDIENCE", "")
+    )
+    #: HMAC signing secret for run tokens. Readable by the API/worker only; the
+    #: sandbox receives a minted token, never this value.
+    broker_token_secret: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_BROKER_TOKEN_SECRET", "")
+    )
+    #: Comma-separated broker model allow-list (empty uses the code default).
+    allowed_models: list[str] = field(
+        default_factory=lambda: [
+            item.strip()
+            for item in os.getenv("EXPERIMENT_ALLOWED_MODELS", "").split(",")
+            if item.strip()
+        ]
+    )
+    #: Curated dataset locations. The image bundles tiny fixtures; a read-only
+    #: bucket prefix can serve larger subsets when Terraform grants it.
+    datasets_dir: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_DATASETS_DIR", "")
+    )
+    datasets_manifest: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_DATASETS_MANIFEST", "")
+    )
+    datasets_bucket: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_DATASETS_BUCKET", "")
+    )
+    datasets_prefix: str = field(
+        default_factory=lambda: os.getenv("EXPERIMENT_DATASETS_PREFIX", "datasets")
+    )
+    run_token_ttl_seconds: int = field(
+        default_factory=lambda: int(
+            os.getenv("EXPERIMENT_RUN_TOKEN_TTL_SECONDS", "1800")
+        )
+    )
+
 
 @dataclass
 class CheckpointConfig:

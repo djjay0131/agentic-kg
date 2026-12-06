@@ -24,6 +24,15 @@ from urllib.parse import urlparse
 
 from agentic_kg.agents.config import SandboxConfig, get_agent_config
 from agentic_kg.agents.experiment_output import parse_experiment_output
+from agentic_kg.agents.experiment_tiers import (
+    TIER_BROKER_MODELS,
+    TIER_REAL_DATA,
+    allowed_models,
+    detect_availability,
+    is_embedding_model,
+    tier_memory_limit,
+    tier_timeout_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,8 +213,60 @@ class ExecutionBackend(Protocol):
         timeout_s: int | None = None,
         mem_mb: int | None = None,
         inputs: dict[str, Any] | None = None,
+        experiment: dict[str, Any] | None = None,
     ) -> SandboxResult:
-        """Execute ``code`` and return captured output and provenance."""
+        """Execute ``code`` and return captured output and provenance.
+
+        ``experiment`` carries the approved tier, run token and resource
+        coordinates (ADR-0014). A backend that predates tiers may ignore it.
+        """
+
+
+def _tier(experiment: dict[str, Any] | None) -> int:
+    try:
+        return int((experiment or {}).get("tier") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _experiment_env(experiment: dict[str, Any] | None) -> dict[str, str]:
+    """Environment the generated script uses to reach the broker/datasets.
+
+    The sandbox receives a run token and coordinates only. It never receives the
+    signing secret or a provider key (ADR-0014).
+    """
+    if not experiment:
+        return {}
+    tier = _tier(experiment)
+    env: dict[str, str] = {"EXPERIMENT_TIER": str(tier)}
+    run_token = str(experiment.get("run_token") or "")
+    if run_token:
+        env["EXPERIMENT_RUN_TOKEN"] = run_token
+    broker_url = str(experiment.get("broker_url") or "")
+    if broker_url:
+        env["EXPERIMENT_BROKER_URL"] = broker_url
+    audience = str(experiment.get("broker_audience") or "")
+    if audience:
+        env["EXPERIMENT_BROKER_AUDIENCE"] = audience
+    models = experiment.get("models") or []
+    if models:
+        env["EXPERIMENT_MODELS"] = ",".join(str(model) for model in models)
+    datasets = experiment.get("datasets") or []
+    if datasets:
+        env["EXPERIMENT_DATASETS"] = ",".join(str(name) for name in datasets)
+    datasets_dir = str(experiment.get("datasets_dir") or "")
+    if datasets_dir:
+        env["EXPERIMENT_DATASETS_DIR"] = datasets_dir
+    datasets_manifest = str(experiment.get("datasets_manifest") or "")
+    if datasets_manifest:
+        env["EXPERIMENT_DATASETS_MANIFEST"] = datasets_manifest
+    datasets_bucket = str(experiment.get("datasets_bucket") or "")
+    if datasets_bucket:
+        env["EXPERIMENT_DATASETS_BUCKET"] = datasets_bucket
+    datasets_prefix = str(experiment.get("datasets_prefix") or "")
+    if datasets_prefix:
+        env["EXPERIMENT_DATASETS_PREFIX"] = datasets_prefix
+    return env
 
 
 def _write_inputs(inputs: dict[str, Any] | None, directory: Path) -> None:
@@ -262,6 +323,7 @@ class DockerSandbox:
         timeout_s: int | None = None,
         mem_mb: int | None = None,
         inputs: dict[str, Any] | None = None,
+        experiment: dict[str, Any] | None = None,
     ) -> SandboxResult:
         """
         Execute a Python script in a sandboxed container.
@@ -286,8 +348,13 @@ class DockerSandbox:
             pkg_str = " ".join(packages)
             setup_script = f"pip install --quiet {pkg_str} 2>/dev/null && "
 
-        timeout = timeout_s or self.config.timeout_seconds
-        memory = f"{mem_mb}m" if mem_mb else self.config.memory_limit
+        tier = _tier(experiment)
+        timeout = timeout_s or (
+            tier_timeout_seconds(tier) if tier else self.config.timeout_seconds
+        )
+        memory = f"{mem_mb}m" if mem_mb else (
+            tier_memory_limit(tier) if tier else self.config.memory_limit
+        )
         experiment_id = uuid.uuid4().hex
         started_at = _utc_now()
 
@@ -314,8 +381,12 @@ class DockerSandbox:
                     "EXPERIMENT_INPUT_DIR": "/mnt/inputs",
                     # ``experiment_io.report`` lives beside the runner in /app.
                     "PYTHONPATH": "/app",
+                    **_experiment_env(experiment),
                 },
-                network_disabled=self.config.network_disabled,
+                # A Tier 1/2 script must reach the broker; the Docker backend is
+                # the local/dev path only, so the deployed cloudrun_job backend's
+                # firewall remains the isolation control (ADR-0009/0014).
+                network_disabled=self.config.network_disabled and tier == 0,
                 mem_limit=memory,
                 cpu_quota=int(self.config.cpu_limit * 100000),
                 read_only=self.config.read_only_rootfs,
@@ -442,9 +513,13 @@ class CloudRunJobBackend:
         timeout_s: int | None = None,
         mem_mb: int | None = None,
         inputs: dict[str, Any] | None = None,
+        experiment: dict[str, Any] | None = None,
     ) -> SandboxResult:
         del mem_mb  # CPU/memory are Job-level caps, not per-execution overrides.
-        timeout = timeout_s or self.config.timeout_seconds
+        tier = _tier(experiment)
+        timeout = timeout_s or (
+            tier_timeout_seconds(tier) if tier else self.config.timeout_seconds
+        )
         experiment_id = uuid.uuid4().hex
         prefix = self._prefix(experiment_id)
         script_uri = f"{prefix}/script.py"
@@ -465,16 +540,25 @@ class CloudRunJobBackend:
                 json.dumps(inputs or {}, default=str).encode("utf-8"),
                 content_type="application/json",
             )
+            run_env = {
+                "EXPERIMENT_ID": experiment_id,
+                "EXPERIMENT_RESULT_URI": result_uri,
+                # Leave a small margin so the runner can upload partial output
+                # before the Job-level cap kills the container.
+                "EXPERIMENT_TIMEOUT_S": str(max(1, timeout - 5)),
+                **_experiment_env(experiment),
+            }
+            run_kwargs: dict[str, Any] = {}
+            if tier:
+                # A Tier 1/2 run may need a longer execution timeout than the
+                # Job template's default. Only pass the override when a tier
+                # asks for it, so older clients/tests are untouched.
+                run_kwargs["timeout"] = timeout
             execution_name = self._run.run_job(
                 self.job_resource_name,
                 args=[script_uri],
-                env={
-                    "EXPERIMENT_ID": experiment_id,
-                    "EXPERIMENT_RESULT_URI": result_uri,
-                    # Leave a small margin so the runner can upload partial
-                    # output before the Job-level cap kills the container.
-                    "EXPERIMENT_TIMEOUT_S": str(max(1, timeout - 5)),
-                },
+                env=run_env,
+                **run_kwargs,
             )
             execution = self._poll(
                 execution_name,
@@ -852,23 +936,29 @@ class CloudRunJobClient:
         return credentials.token
 
     def run_job(
-        self, job_resource_name: str, *, args: list[str], env: dict[str, str]
+        self,
+        job_resource_name: str,
+        *,
+        args: list[str],
+        env: dict[str, str],
+        timeout: int | None = None,
     ) -> str:
         import httpx
 
-        body = {
-            "overrides": {
-                "containerOverrides": [
-                    {
-                        "args": args,
-                        "env": [
-                            {"name": name, "value": value}
-                            for name, value in env.items()
-                        ],
-                    }
-                ]
-            }
+        overrides: dict[str, Any] = {
+            "containerOverrides": [
+                {
+                    "args": args,
+                    "env": [
+                        {"name": name, "value": value}
+                        for name, value in env.items()
+                    ],
+                }
+            ]
         }
+        if timeout:
+            overrides["timeout"] = f"{int(timeout)}s"
+        body = {"overrides": overrides}
         response = httpx.post(
             f"{self._base_url()}/{job_resource_name}:run",
             headers={"Authorization": f"Bearer {self._token()}"},
@@ -1552,3 +1642,289 @@ def create_execution_backend(
         f"Unknown EXPERIMENT_BACKEND={config.backend!r}; "
         "expected 'docker' or 'cloudrun_job'"
     )
+
+
+# =============================================================================
+# Deploy probes for the real-experiment tiers (ADR-0014)
+# =============================================================================
+
+
+@dataclass
+class TierCheckReport:
+    """Outcome of one ``sandbox-check`` tier probe."""
+
+    tier: int
+    ok: bool
+    category: str
+    message: str
+    skipped: bool = False
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "ok": self.ok,
+            "category": self.category,
+            "message": self.message,
+            "skipped": self.skipped,
+            "details": self.details,
+        }
+
+
+def _probe_models(models: list[str]) -> tuple[str | None, str | None]:
+    chat = next((m for m in models if not is_embedding_model(m)), None)
+    embed = next((m for m in models if is_embedding_model(m)), None)
+    return chat, embed
+
+
+def run_tier1_check(
+    config: SandboxConfig,
+    *,
+    http: Any = None,
+    clock: Any = time.time,
+) -> TierCheckReport:
+    """Prove the broker answers, meters and enforces its request cap.
+
+    Skips (does not fail) when the broker is not configured. When it *is*
+    configured, a missing/blocked broker is a real failure: the deploy must not
+    go green on a Tier 1 capability it never exercised.
+    """
+    if not config.broker_url or not config.broker_token_secret:
+        missing = [
+            name
+            for name, value in (
+                ("EXPERIMENT_BROKER_URL", config.broker_url),
+                ("EXPERIMENT_BROKER_TOKEN_SECRET", config.broker_token_secret),
+            )
+            if not value
+        ]
+        return TierCheckReport(
+            tier=TIER_BROKER_MODELS,
+            ok=True,
+            category="skipped",
+            message=(
+                "Tier 1 probe skipped: broker infrastructure is not configured "
+                f"({', '.join(missing)})"
+            ),
+            skipped=True,
+        )
+
+    from agentic_kg.agents.experiment_broker import (
+        metadata_id_token,
+        mint_run_token,
+    )
+
+    models = config.allowed_models or allowed_models()
+    chat_model, embed_model = _probe_models(models)
+    if not chat_model or not embed_model:
+        return TierCheckReport(
+            tier=TIER_BROKER_MODELS,
+            ok=False,
+            category="broker_error",
+            message=(
+                "Tier 1 probe needs one chat and one embedding model in the "
+                f"allow-list; got {models}"
+            ),
+        )
+
+    run_id = f"sandbox-check-tier1-{uuid.uuid4().hex}"
+    token = mint_run_token(
+        run_id=run_id,
+        experiment_id=run_id,
+        tier=TIER_BROKER_MODELS,
+        models=[chat_model, embed_model],
+        datasets=[],
+        caps={
+            # Two calls are allowed; the third must be rejected.
+            "max_requests": 2,
+            "max_input_tokens": 4_000,
+            "max_output_tokens": 2_000,
+            "max_usd": 0.05,
+            "wall_clock_seconds": 120,
+        },
+        secret=config.broker_token_secret,
+        now=int(clock()),
+    )
+    headers = {
+        "X-Experiment-Run-Token": token,
+        "Content-Type": "application/json",
+    }
+    if config.broker_audience:
+        identity = metadata_id_token(config.broker_audience)
+        if identity:
+            headers["Authorization"] = f"Bearer {identity}"
+
+    client = http or _http_client()
+    base = config.broker_url.rstrip("/")
+
+    def call(path: str, payload: dict[str, Any]) -> Any:
+        return client.post(base + path, headers=headers, json=payload, timeout=60.0)
+
+    try:
+        chat = call(
+            "/internal/experiments/broker/chat",
+            {
+                "model": chat_model,
+                "messages": [
+                    {"role": "user", "content": "Reply with the single word ok."}
+                ],
+                "max_tokens": 8,
+            },
+        )
+        if chat.status_code >= 400:
+            return TierCheckReport(
+                tier=TIER_BROKER_MODELS,
+                ok=False,
+                category="broker_error",
+                message=(
+                    "Tier 1 chat probe failed "
+                    f"({chat.status_code}): {_probe_detail(chat)}"
+                ),
+            )
+        embed = call(
+            "/internal/experiments/broker/embed",
+            {"model": embed_model, "input": ["sandbox-check"]},
+        )
+        if embed.status_code >= 400:
+            return TierCheckReport(
+                tier=TIER_BROKER_MODELS,
+                ok=False,
+                category="broker_error",
+                message=(
+                    "Tier 1 embedding probe failed "
+                    f"({embed.status_code}): {_probe_detail(embed)}"
+                ),
+            )
+        over = call(
+            "/internal/experiments/broker/chat",
+            {
+                "model": chat_model,
+                "messages": [{"role": "user", "content": "This call must be capped."}],
+                "max_tokens": 8,
+            },
+        )
+        if over.status_code != 429:
+            return TierCheckReport(
+                tier=TIER_BROKER_MODELS,
+                ok=False,
+                category="cap_not_enforced",
+                message=(
+                    "Tier 1 over-cap call was not rejected (expected 429, got "
+                    f"{over.status_code}); the request cap is not enforced"
+                ),
+            )
+        usage = chat.json().get("run") if hasattr(chat, "json") else {}
+        return TierCheckReport(
+            tier=TIER_BROKER_MODELS,
+            ok=True,
+            category="ok",
+            message=(
+                "Tier 1 broker answered a chat and an embedding call and "
+                "rejected an over-cap call"
+            ),
+            details={"usage": usage, "models": [chat_model, embed_model]},
+        )
+    except Exception as exc:  # noqa: BLE001 - the check reports, never raises
+        return TierCheckReport(
+            tier=TIER_BROKER_MODELS,
+            ok=False,
+            category=classify_sandbox_error(exc),
+            message=f"Tier 1 probe failed: {type(exc).__name__}: {exc}",
+        )
+
+
+def _http_client():
+    import httpx
+
+    return httpx
+
+
+def _probe_detail(response: Any) -> str:
+    try:
+        return str(response.text)[:300]
+    except Exception:  # noqa: BLE001 - detail is best effort
+        return ""
+
+
+def run_tier2_check(config: SandboxConfig) -> TierCheckReport:
+    """Prove a generated Tier 2 script can load a curated dataset subset."""
+    from agentic_kg.agents import experiment_io
+
+    names_before = {
+        key: os.environ.get(key)
+        for key in (
+            "EXPERIMENT_DATASETS_DIR",
+            "EXPERIMENT_DATASETS_MANIFEST",
+            "EXPERIMENT_DATASETS_BUCKET",
+            "EXPERIMENT_DATASETS_PREFIX",
+        )
+    }
+    try:
+        probe_env = dict(os.environ)
+        if config.datasets_dir:
+            probe_env["EXPERIMENT_DATASETS_DIR"] = config.datasets_dir
+        if config.datasets_manifest:
+            probe_env["EXPERIMENT_DATASETS_MANIFEST"] = config.datasets_manifest
+        if config.datasets_bucket:
+            probe_env["EXPERIMENT_DATASETS_BUCKET"] = config.datasets_bucket
+        if config.datasets_prefix:
+            probe_env["EXPERIMENT_DATASETS_PREFIX"] = config.datasets_prefix
+        available = detect_availability(
+            probe_env, datasets_dir=config.datasets_dir or None
+        )
+        if not available.datasets_available:
+            return TierCheckReport(
+                tier=TIER_REAL_DATA,
+                ok=True,
+                category="skipped",
+                message=(
+                    "Tier 2 probe skipped: dataset infrastructure is not "
+                    f"configured ({available.datasets_reason})"
+                ),
+                skipped=True,
+            )
+        if config.datasets_dir:
+            os.environ["EXPERIMENT_DATASETS_DIR"] = config.datasets_dir
+        if config.datasets_manifest:
+            os.environ["EXPERIMENT_DATASETS_MANIFEST"] = config.datasets_manifest
+        if config.datasets_bucket:
+            os.environ["EXPERIMENT_DATASETS_BUCKET"] = config.datasets_bucket
+        if config.datasets_prefix:
+            os.environ["EXPERIMENT_DATASETS_PREFIX"] = config.datasets_prefix
+        listing = experiment_io.datasets.list()
+        if not listing:
+            return TierCheckReport(
+                tier=TIER_REAL_DATA,
+                ok=False,
+                category="dataset_error",
+                message="Tier 2 probe found an empty dataset manifest",
+            )
+        name = listing[0]["name"]
+        dataset = experiment_io.datasets.load(name)
+        if len(dataset) == 0:
+            return TierCheckReport(
+                tier=TIER_REAL_DATA,
+                ok=False,
+                category="dataset_error",
+                message=f"Tier 2 probe loaded dataset {name!r} but it has no rows",
+            )
+        return TierCheckReport(
+            tier=TIER_REAL_DATA,
+            ok=True,
+            category="ok",
+            message=f"Tier 2 probe loaded dataset {name!r} ({len(dataset)} rows)",
+            details={"dataset": dataset.describe()},
+        )
+    except Exception as exc:  # noqa: BLE001 - the check reports, never raises
+        return TierCheckReport(
+            tier=TIER_REAL_DATA,
+            ok=False,
+            category="dataset_error",
+            message=f"Tier 2 probe failed: {type(exc).__name__}: {exc}",
+        )
+    finally:
+        for key, value in names_before.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value

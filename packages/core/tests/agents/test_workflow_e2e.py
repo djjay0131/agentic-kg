@@ -23,17 +23,20 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from agentic_kg.agents import experiment_io
 from agentic_kg.agents.autonomy import parse_policy
 from agentic_kg.agents.checkpoint_store import (
     DurableCheckpointSaver,
     InMemoryCheckpointStore,
 )
-from agentic_kg.agents.config import AgentConfig
+from agentic_kg.agents.config import AgentConfig, SandboxConfig
 from agentic_kg.agents.dispatch import DispatchOutcome
+from agentic_kg.agents.experiment_broker import BrokerService, FakeProvider
 from agentic_kg.agents.gate_agreement import build_recommendation
 from agentic_kg.agents.graph_port import (
     SOURCE_LEGACY,
@@ -236,6 +239,148 @@ class _FakeSandbox:
         )
 
 
+_BROKER_SECRET = "e2e-broker-secret"
+_CHAT_MODEL = "gpt-6.2-sol"
+_EMBED_MODEL = "text-embedding-3-small"
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_DATASETS_DIR = _REPO_ROOT / "config" / "datasets"
+_DATASETS_MANIFEST = _REPO_ROOT / "config" / "experiment_datasets.json"
+
+
+def _broker_service() -> BrokerService:
+    """The real broker code with a deterministic provider behind it."""
+    return BrokerService(
+        secret=_BROKER_SECRET,
+        provider=FakeProvider(reply="ok", input_tokens=12, output_tokens=3),
+        caller_allowlist={"agentic-kg-experiment-staging@example.test"},
+    )
+
+
+#: One ledger for the whole module so a sandbox that calls the broker and the
+#: worker that reads usage share the same run. Run ids are unique per test.
+_BROKER = _broker_service()
+
+
+class _DirectBrokerClient:
+    """Worker-side usage reader that calls the real service in-process."""
+
+    def __init__(self, service: BrokerService) -> None:
+        self.service = service
+
+    def usage(self, run_token: str) -> dict:
+        return self.service.usage(run_token, caller="agentic-kg-experiment-staging@example.test")
+
+
+class _BrokerSandbox:
+    """Simulates a generated Tier 1 script calling the real broker.
+
+    The script does not get a provider key: it uses the run token from the
+    experiment config and the real ``BrokerService`` meters and records the
+    call. This is what makes the e2e a real Tier 1 walk rather than a mocked
+    one.
+    """
+
+    def __init__(self, service: BrokerService) -> None:
+        self.service = service
+        self.calls = 0
+
+    def execute(self, code: str, *, experiment: dict | None = None, **_: Any):
+        self.calls += 1
+        token = str((experiment or {}).get("run_token") or "")
+        if token:
+            self.service.chat(
+                token,
+                model=_CHAT_MODEL,
+                messages=[{"role": "user", "content": "score the simulation"}],
+                max_tokens=16,
+                caller="agentic-kg-experiment-staging@example.test",
+            )
+        return SandboxResult(
+            success=True,
+            stdout=json.dumps(
+                {
+                    "metrics": {"accuracy": 0.9},
+                    "verdict": "promising",
+                    "artifacts": {
+                        "models_used": [_CHAT_MODEL] if token else [],
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+            backend="fake-broker",
+            experiment_id="exp-e2e",
+        )
+
+
+class _Tier2Sandbox:
+    """A Tier 2 script: load a curated fixture, call the broker, report both."""
+
+    def __init__(self, service: BrokerService) -> None:
+        self.service = service
+
+    def execute(self, code: str, *, experiment: dict | None = None, **_: Any):
+        experiment = experiment or {}
+        token = str(experiment.get("run_token") or "")
+        datasets_dir = str(experiment.get("datasets_dir") or _DATASETS_DIR)
+        manifest = str(experiment.get("datasets_manifest") or _DATASETS_MANIFEST)
+        import os
+
+        previous = {
+            key: os.environ.get(key)
+            for key in ("EXPERIMENT_DATASETS_DIR", "EXPERIMENT_DATASETS_MANIFEST")
+        }
+        try:
+            if datasets_dir and manifest:
+                os.environ["EXPERIMENT_DATASETS_DIR"] = datasets_dir
+                os.environ["EXPERIMENT_DATASETS_MANIFEST"] = manifest
+            dataset = experiment_io.datasets.load("factoid_qa_tiny")
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        if token:
+            self.service.chat(
+                token,
+                model=_CHAT_MODEL,
+                messages=[
+                    {"role": "user", "content": f"answer using {len(dataset)} facts"}
+                ],
+                max_tokens=16,
+                caller="agentic-kg-experiment-staging@example.test",
+            )
+        return SandboxResult(
+            success=True,
+            stdout=json.dumps(
+                {
+                    "metrics": {"accuracy": 0.8},
+                    "verdict": "promising",
+                    "artifacts": {
+                        "models_used": [_CHAT_MODEL],
+                        "datasets_used": ["factoid_qa_tiny"],
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+            backend="fake-broker-tier2",
+            experiment_id="exp-tier2",
+        )
+
+
+def _e2e_agent_config() -> AgentConfig:
+    sandbox = SandboxConfig()
+    sandbox.default_tier = 1
+    sandbox.broker_url = "http://broker.test"
+    sandbox.broker_token_secret = _BROKER_SECRET
+    sandbox.allowed_models = [_CHAT_MODEL, _EMBED_MODEL]
+    sandbox.datasets_dir = str(_DATASETS_DIR)
+    sandbox.datasets_manifest = str(_DATASETS_MANIFEST)
+    return AgentConfig(graph_source=SOURCE_LEGACY, sandbox=sandbox)
+
+
 class _FakeRepo:
     """Only the writes the legacy SynthesisAgent performs."""
 
@@ -361,16 +506,19 @@ def _build_runner(
     repo: _FakeRepo,
     sandbox: Any | None = None,
     dispatcher: Any | None = None,
+    service: BrokerService | None = None,
 ) -> WorkflowRunner:
+    service = service or _BROKER
     return WorkflowRunner(
         llm_client=llm,
         repository=repo,
         checkpointer=DurableCheckpointSaver(store),
-        config=AgentConfig(graph_source=SOURCE_LEGACY),
+        config=_e2e_agent_config(),
         graph_port=_FakeGraphPort(),
-        sandbox=sandbox or _FakeSandbox(),
+        sandbox=sandbox if sandbox is not None else _BrokerSandbox(service),
         output_store=outputs,
         dispatcher=dispatcher,
+        broker_client=_DirectBrokerClient(service),
     )
 
 
@@ -885,10 +1033,11 @@ async def test_adversarial_sandbox_output_still_reaches_review(e2e, payload):
 class _FlakySandbox:
     """Fails the first execution with an infrastructure error, then succeeds."""
 
-    def __init__(self) -> None:
+    def __init__(self, service: BrokerService | None = None) -> None:
         self.calls = 0
+        self.service = service or _BROKER
 
-    def execute(self, code: str, **_: Any) -> SandboxResult:
+    def execute(self, code: str, *, experiment: dict | None = None, **_: Any) -> SandboxResult:
         self.calls += 1
         if self.calls == 1:
             return SandboxResult(
@@ -902,9 +1051,24 @@ class _FlakySandbox:
                 failure_category="job_timeout",
                 backend="cloudrun_job",
             )
+        token = str((experiment or {}).get("run_token") or "")
+        if token:
+            self.service.chat(
+                token,
+                model=_CHAT_MODEL,
+                messages=[{"role": "user", "content": "retry"}],
+                max_tokens=16,
+                caller="agentic-kg-experiment-staging@example.test",
+            )
         return SandboxResult(
             success=True,
-            stdout='{"metrics": {"accuracy": 0.9}}',
+            stdout=json.dumps(
+                {
+                    "metrics": {"accuracy": 0.9},
+                    "verdict": "promising",
+                    "artifacts": {"models_used": [_CHAT_MODEL] if token else []},
+                }
+            ),
             stderr="",
             exit_code=0,
             backend="fake",
@@ -1313,3 +1477,51 @@ async def test_two_process_walk_reads_every_job_advance_and_rejects_a_stale_gate
     assert state["synthesis_report"]["source_problem_id"] == "p0"
     listed = {row["run_id"]: row for row in api.list_workflows()}
     assert listed[run_id]["status"] == WorkflowStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_tier_two_run_loads_a_fixture_dataset(e2e):
+    """A Tier 2 walk loads a curated fixture through experiment_io (ADR-0014)."""
+    runner = _build_runner(
+        e2e["llm"],
+        InMemoryCheckpointStore(),
+        outputs=InMemoryAgentOutputStore(),
+        repo=e2e["repo"],
+        sandbox=_Tier2Sandbox(_BROKER),
+    )
+    run_id = await runner.start_workflow(max_problems=20)
+    await runner.resume_workflow(
+        run_id,
+        CheckpointType.SELECT_PROBLEM,
+        CheckpointDecision.APPROVE,
+        edited_data={"problem_id": "p0"},
+    )
+    state = await runner.resume_workflow(
+        run_id,
+        CheckpointType.APPROVE_PROPOSAL,
+        CheckpointDecision.APPROVE,
+        edited_data={
+            "experiment": {
+                "tier": 2,
+                "models": [_CHAT_MODEL],
+                "datasets": ["factoid_qa_tiny"],
+                "budget_usd": 0.1,
+            }
+        },
+    )
+
+    assert state["status"] == WorkflowStatus.WAITING_CHECKPOINT.value
+    assert state["current_step"] == CheckpointType.REVIEW_EVALUATION.value
+    result = state["evaluation_result"]
+    experiment = result["experiment"]
+    assert experiment["tier"] == 2
+    assert experiment["real_evidence"] is True
+    assert "factoid_qa_tiny" in experiment["datasets_used"]
+    assert experiment["dataset_versions"]["factoid_qa_tiny"] == "v1"
+    assert experiment["usage"]["requests"] >= 1
+    recommendation = build_recommendation(
+        CheckpointType.REVIEW_EVALUATION.value, state
+    )
+    assert recommendation is not None
+    assert recommendation.action == "approve"
+    assert "real evidence" in recommendation.rationale

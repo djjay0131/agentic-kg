@@ -128,6 +128,14 @@ def test_review_evaluation_recommendation_records_abstention():
                 "verdict": "promising",
                 "feasibility_score": 0.7,
                 "provenance": {"abstained": False},
+                # ADR-0014: a grounded recommendation must be real evidence;
+                # a Tier 0 simulation is capped at inconclusive.
+                "experiment": {
+                    "tier": 1,
+                    "tier_label": "real models (brokered)",
+                    "real_evidence": True,
+                    "usage": {"requests": 1},
+                },
             }
         },
     )
@@ -181,7 +189,7 @@ def test_review_evaluation_recommendation_keeps_limitation_text_out_of_the_line(
     )
 
     assert recommendation is not None
-    assert recommendation.rationale == "evaluation verdict inconclusive"
+    assert recommendation.rationale.startswith("evaluation verdict inconclusive")
     assert "Max retries" not in recommendation.rationale
 
 
@@ -301,3 +309,26 @@ def test_promotion_criteria_fail_closed_and_explicit_zero_is_met():
     assert criteria_met(None, 100, 1.0) is False
     zero = PromotionCriteria(min_decisions=0, min_agreement_lower_bound=0.0)
     assert criteria_met(zero, 0, None) is True
+
+
+def test_tier_zero_simulation_never_recommends_approval():
+    """ADR-0014: a simulation cannot produce a positive review recommendation."""
+    recommendation = build_recommendation(
+        "review_evaluation",
+        {
+            "evaluation_result": {
+                "verdict": "promising",
+                "feasibility_score": 0.9,
+                "provenance": {"abstained": False},
+                "experiment": {
+                    "tier": 0,
+                    "tier_label": "simulation only",
+                    "real_evidence": False,
+                },
+            }
+        },
+    )
+    assert recommendation is not None
+    assert recommendation.action == "reject"
+    assert "simulation only" in recommendation.rationale
+    assert recommendation.details["tier"] == 0

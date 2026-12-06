@@ -347,6 +347,53 @@ def derive_pending_gate(
     return "running", None
 
 
+def _reported_experiment_usd(state: dict) -> float:
+    """Actual brokered spend recorded on an evaluation result (ADR-0014)."""
+    evaluation = state.get("evaluation_result")
+    if not isinstance(evaluation, dict):
+        return 0.0
+    experiment = evaluation.get("experiment")
+    if not isinstance(experiment, dict):
+        return 0.0
+    usage = experiment.get("usage")
+    if not isinstance(usage, dict):
+        return 0.0
+    try:
+        return round(float(usage.get("cost_usd") or 0.0), 8)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _refresh_budget(cycle: ResearchCycle) -> None:
+    """Recompute the cycle's experiment spend from its workflow entries.
+
+    Idempotent: called after every sync, so re-reading a workflow does not
+    double-count. Brokered spend counts against the same per-cycle USD cap as
+    the documented per-workflow estimate.
+    """
+    cycle.budget.experiment_usd = round(
+        sum(entry.experiment_usd for entry in cycle.workflow_runs), 8
+    )
+    if (
+        cycle.budget.max_llm_usd > 0
+        and cycle.budget.est_llm_usd + cycle.budget.experiment_usd
+        > cycle.budget.max_llm_usd
+    ):
+        cycle.budget.stopped_by_budget = True
+
+
+def _requested_experiment_usd(edited_data: dict[str, Any] | None) -> float:
+    if not isinstance(edited_data, dict):
+        return 0.0
+    payload = edited_data.get("experiment")
+    if not isinstance(payload, dict):
+        payload = edited_data
+    try:
+        return max(0.0, float(payload.get("budget_usd") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _sync_entry(entry: CycleWorkflow, state: dict, *, now: str) -> CycleWorkflow:
     """Update a cycle's workflow entry from the workflow's durable state."""
     new_state, pending = derive_pending_gate(state, entry.gate_decisions)
@@ -363,6 +410,7 @@ def _sync_entry(entry: CycleWorkflow, state: dict, *, now: str) -> CycleWorkflow
     entry.problem_statement = (
         state.get("selected_problem_statement") or entry.problem_statement
     )
+    entry.experiment_usd = _reported_experiment_usd(state)
     entry.updated_at = now
     if new_state in ("completed", "rejected", "failed", "cancelled"):
         entry.finished_at = entry.finished_at or now
@@ -395,6 +443,7 @@ def sync_cycle_run(
             changed = True
         if not changed:
             continue
+        _refresh_budget(cycle)
         cycle.status = _cycle_status(cycle)  # type: ignore[assignment]
         if cycle.status not in ("running", "awaiting_gate"):
             cycle.finished_at = cycle.finished_at or stamp
@@ -474,6 +523,7 @@ def _build_report(
             max_papers=0,
             max_llm_usd=cycle.budget.max_llm_usd,
             est_llm_usd=cycle.budget.est_llm_usd,
+            experiment_usd=cycle.budget.experiment_usd,
             stopped_by_budget=cycle.budget.stopped_by_budget,
         ),
         proposed_queries=[
@@ -737,6 +787,7 @@ async def _reconcile(
                 promotion=promotion,
                 now_iso=now_iso,
             )
+    _refresh_budget(cycle)
     cycle.status = _cycle_status(cycle)  # type: ignore[assignment]
     return cycle
 
@@ -913,12 +964,16 @@ async def run_cycle(
             )
             break
         if cycle.budget.max_llm_usd > 0:
-            projected = cycle.budget.est_llm_usd + config.est_usd_per_workflow
+            projected = (
+                cycle.budget.est_llm_usd
+                + cycle.budget.experiment_usd
+                + config.est_usd_per_workflow
+            )
             if projected > cycle.budget.max_llm_usd:
                 cycle.budget.stopped_by_budget = True
                 cycle.note = (
                     f"stopped before starting {problem_id}: projected "
-                    f"est_llm_usd {projected:.4f} > cap "
+                    f"llm+experiment usd {projected:.4f} > cap "
                     f"{cycle.budget.max_llm_usd:.4f}"
                 )
                 break
@@ -1097,6 +1152,20 @@ class ResearchCycleService:
                 )
                 self._cycles.save(cycle)
                 raise CycleBudgetExceeded(cycle.note)
+            requested_usd = _requested_experiment_usd(edited_data)
+            if requested_usd and cycle.budget.max_llm_usd > 0:
+                committed = (
+                    cycle.budget.est_llm_usd + cycle.budget.experiment_usd
+                )
+                if committed + requested_usd > cycle.budget.max_llm_usd:
+                    cycle.budget.stopped_by_budget = True
+                    cycle.note = (
+                        "gate decision refused: requested experiment budget "
+                        f"${requested_usd:.4f} would exceed the cycle cap "
+                        f"${cycle.budget.max_llm_usd:.4f}"
+                    )
+                    self._cycles.save(cycle)
+                    raise CycleBudgetExceeded(cycle.note)
             cycle.budget.experiments += 1
 
         stamp = iso(now or utc_now())
@@ -1158,6 +1227,7 @@ class ResearchCycleService:
                 )
                 dispatched = False
             _sync_entry(entry, state, now=stamp)
+            _refresh_budget(cycle)
             if dispatched:
                 # The worker owns the run now. Keep the cycle honest about
                 # that instead of deriving "completed" from a decision whose
