@@ -78,6 +78,10 @@ jobs:
               - 'packages/core/src/agentic_kg/agents/experiment_runner.py'
               - 'packages/core/src/agentic_kg/agents/experiment_io.py'
               - 'docker/Dockerfile.experiment'
+              # Bundled Tier 2 manifest + fixtures are copied into the image
+              # (ADR-0014); a change here must rebuild it, not ship a stale one.
+              - 'config/experiment_datasets.json'
+              - 'config/datasets/**'
 
   # Run full test suite
   test:
