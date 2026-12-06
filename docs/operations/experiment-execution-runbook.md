@@ -219,8 +219,44 @@ gcloud run jobs update agentic-kg-experiment-staging \
 Terraform remains the owner of env, IAM, VPC and scaling; manual runs must not
 pass `--set-env-vars`, `--set-secrets` or resource flags.
 
+## Experiment tiers (ADR-0014)
+
+Tier 0 is the offline simulation above and remains the default. Tier 1 adds
+metered chat/embedding access through the internal broker; Tier 2 adds curated
+datasets. Both are opt-in per proposal: the human chooses the tier and a USD cap
+at the `approve_proposal` gate.
+
+Terraform in this repo is **code only**; nothing below is applied automatically.
+Until the owner applies it, a requested Tier 1/2 degrades to Tier 0 and the
+review gate says why. The `sandbox-check` Tier 1/2 probes are reported as
+`skipped`.
+
+Owner apply/grant list:
+
+1. Generate a real version for Secret `EXPERIMENT_BROKER_TOKEN_SECRET` (the
+   Terraform seed is the public placeholder, which the broker refuses). The API
+   and the ingest/workflow Job read it; the experiment Job does not.
+2. Grant the API and workflow identities `secretmanager.secretAccessor` on that
+   secret (the project-level grant already covers the default compute SA).
+3. Create the curated datasets bucket and grant the experiment SA
+   `objectViewer` scoped to the datasets prefix (`experiment_datasets_bucket`,
+   `experiment_datasets_prefix`).
+4. Set `experiment_broker_url`, `experiment_broker_audience`,
+   `experiment_broker_cidr` (the broker's internal/PSC endpoint range),
+   `experiment_allowed_models` and `experiment_broker_allowed_callers` (the
+   experiment SA email). The CIDR is the only new egress the sandbox gets.
+5. If Tier 2 needs more than the current 300 s, raise `experiment_job_timeout`
+   (and `experiment_tier2_memory`, `experiment_tier2_timeout_seconds`).
+6. Re-run `agentic-kg sandbox-check`: its Tier 1 probe must show a chat + an
+   embedding call and a rejected over-cap call, and its Tier 2 probe must load a
+   fixture.
+
+The broker's usage ledger is in-memory and the broker is intended to run as a
+single instance; a durable multi-instance ledger is a named follow-up.
+
 ## Related
 
 - [ADR-0009 — Cloud Run Job execution backend](https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0009-cloud-run-job-execution-backend.md)
+- [ADR-0014 — Real experiment tiers](https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0014-real-experiment-tiers.md)
 - [Deploy paths](deploy-runbook.html)
 - [Neo4j hardening](neo4j-hardening-runbook.html)

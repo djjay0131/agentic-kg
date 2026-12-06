@@ -7,6 +7,41 @@ Last updated: 2026-11-28
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Real experiment tiers — brokered models + curated datasets (2026-12-06, T71)
+
+`feat/real-experiment-tiers` (ADR-0014) lets the evaluation step run **real**
+experiments instead of only simulations, chosen per proposal by an explicit,
+recorded tier the human approves with its budget.
+
+- **Tiers.** Tier 0 is today's offline simulation and the default. Tier 1 adds
+  metered chat/embedding access through an internal broker; Tier 2 adds curated,
+  manifest-versioned datasets and a longer time/memory budget. A tier whose
+  infrastructure is absent degrades to Tier 0 and the gate records why.
+- **Broker, not an open relay.** The sandbox holds only a short-lived signed run
+  token; the broker verifies the experiment service identity *and* the token,
+  then enforces per-run request/input/output/USD/wall-clock caps and logs each
+  call by model/tokens/cost (never prompt content). The provider key stays in
+  the platform. `/internal/experiments/broker/*` is on the API; Terraform adds a
+  single TCP/443 egress allow to the broker CIDR.
+- **Datasets.** `config/experiment_datasets.json` records name/task/version/
+  licence/source/hash. Tiny fixtures are bundled in the experiment image;
+  larger subsets are read-only from the datasets bucket. `experiment_io.datasets`
+  refuses an unknown name, a hash mismatch or a missing file.
+- **Code prompt.** States the granted tier and the `experiment_io.llm` /
+  `experiment_io.datasets` helpers, forbids inventing data when real data is
+  granted, and requires the script to report models/datasets actually used.
+- **Evidence.** `EvaluationResult`/`ExecutionProvenance`/the provenance envelope
+  carry tier, models, dataset versions, measured-on vs assumed, and usage/cost.
+  Tier 0 is labelled "simulation only" and its verdict is capped at
+  `inconclusive`; a real Tier 1/2 run is labelled real evidence.
+- **Budgets + UI.** The approve_proposal gate renders tier/models/datasets and an
+  editable USD cap; review_evaluation shows usage/cost and measured-vs-assumed.
+  Brokered spend is added to the cycle's per-cycle USD cap.
+- **Deploy.** `sandbox-check` gains a Tier 1 probe (chat+embed and an over-cap
+  call that must be rejected) and a Tier 2 probe (load a fixture), skipped until
+  the infra exists. Terraform is code-only here; the owner apply list is in the
+  ADR. No terraform apply, no IAM change, no secret value read in this PR.
+
 ## Tolerant experiment output + workflow list/detail performance (2026-11-28, T70)
 
 `fix/tolerant-experiment-output` fixes the run after #173 that reached
