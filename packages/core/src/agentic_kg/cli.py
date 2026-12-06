@@ -1935,6 +1935,33 @@ def run_sandbox_check(args) -> None:
         if key not in {"stdout", "stderr"}
     }
 
+    # Tier 1/2 probes (ADR-0014). Each is skipped with a notice until its
+    # infrastructure exists, so deploy is never green on a capability it did not
+    # exercise. A configured-but-broken tier fails the check.
+    tier_failures: list[str] = []
+    try:
+        from agentic_kg.agents.sandbox import (
+            run_tier1_check,
+            run_tier2_check,
+        )
+
+        tier_reports = {
+            "tier1": run_tier1_check(config),
+            "tier2": run_tier2_check(config),
+        }
+    except Exception as exc:  # noqa: BLE001 - a probe must not crash the check
+        tier_reports = {}
+        tier_failures.append(
+            f"tier probes crashed: {type(exc).__name__}: {exc}"
+        )
+    if tier_reports:
+        verdict["tiers"] = {
+            name: item.as_dict() for name, item in tier_reports.items()
+        }
+        for name, item in tier_reports.items():
+            if not item.ok and not item.skipped:
+                tier_failures.append(f"{name}: [{item.category}] {item.message}")
+
     details: list[str] = []
     if args.json_output:
         details.append(json.dumps(report.as_dict(), indent=2, sort_keys=True))
@@ -1958,8 +1985,16 @@ def run_sandbox_check(args) -> None:
             "sandbox-check OK: upload, experiment Job execution, poll and "
             "read-back succeeded"
         )
+    for name, item in tier_reports.items():
+        if item.skipped:
+            details.append(f"sandbox-check {name} skipped: {item.message}")
+        elif item.ok:
+            details.append(f"sandbox-check {name} OK: {item.message}")
+    if tier_failures:
+        extra = "; ".join(tier_failures)
+        error = f"{error}; {extra}" if error else f"sandbox-check failed: {extra}"
     emit_verdict(verdict, details=details, error=error)
-    if not report.ok:
+    if not report.ok or tier_failures:
         raise SystemExit(1)
 
 

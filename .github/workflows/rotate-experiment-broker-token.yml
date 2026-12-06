@@ -1,0 +1,114 @@
+# Rotate the experiment broker's run-token signing key (ADR-0014, ADR-0007).
+#
+# Scheduled monthly AND runnable on demand. One concurrency group: a queued run
+# waits rather than cancelling one that is mid-cutover. Never triggered by a
+# push or PR.
+#
+# The key never leaves GCP and is never read here:
+#   1. pin the rotation Job at the current `job` image
+#   2. execute it under its own identity, which GENERATES the key and adds a
+#      version to EXPERIMENT_BROKER_TOKEN_SECRET
+#   3. roll the API service and the ingest Job onto the new `:latest` with a
+#      label stamp so a fresh revision/template resolves it
+#   4. disable the superseded versions (metadata only)
+#
+# This workflow never generates, reads, pipes or prints a value. On failure it
+# stops before disabling anything, so a re-run can recover safely.
+
+name: Rotate Experiment Broker Token
+
+on:
+  schedule:
+    - cron: '37 4 3 * *'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Why this rotation is being run (recorded in the summary)'
+        required: false
+        default: 'scheduled rotation'
+
+concurrency:
+  group: rotate-experiment-broker-token
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGION: us-central1
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  ENVIRONMENT: staging
+  SECRET_ID: EXPERIMENT_BROKER_TOKEN_SECRET
+
+jobs:
+  rotate:
+    name: Rotate staging broker signing key
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Pin the rotation Job at the current job image
+        run: |
+          set -euo pipefail
+          IMAGE="$(gcloud run jobs describe "agentic-kg-ingest-$ENVIRONMENT" \
+            --region="$REGION" --project="$PROJECT_ID" \
+            --format='value(spec.template.spec.template.spec.containers[0].image)')"
+          gcloud run jobs update "agentic-kg-rotate-broker-token-$ENVIRONMENT" \
+            --region="$REGION" --project="$PROJECT_ID" --image="$IMAGE" \
+            --command=python --args=-m,agentic_kg.rotate_broker_token_gcp
+
+      - name: Run the in-GCP rotation Job (generates and stores the key)
+        run: |
+          gcloud run jobs execute "agentic-kg-rotate-broker-token-$ENVIRONMENT" \
+            --region="$REGION" --project="$PROJECT_ID" --wait
+
+      - name: Roll the API and ingest Job onto the new secret version
+        run: |
+          set -euo pipefail
+          gcloud run services update "agentic-kg-api-$ENVIRONMENT" \
+            --region="$REGION" --project="$PROJECT_ID" \
+            --update-secrets="EXPERIMENT_BROKER_TOKEN_SECRET=$SECRET_ID:latest" \
+            --update-labels=broker-token-rotated=${{ github.run_id }}
+          # A Job resolves a `:latest` secret ref at execution time; a label
+          # update makes the new template visible without re-declaring env.
+          gcloud run jobs update "agentic-kg-ingest-$ENVIRONMENT" \
+            --region="$REGION" --project="$PROJECT_ID" \
+            --update-labels=broker-token-rotated=${{ github.run_id }}
+
+      - name: Disable the superseded secret versions
+        run: |
+          set -euo pipefail
+          gcloud secrets versions list "$SECRET_ID" \
+            --project="$PROJECT_ID" --filter='state=ENABLED' \
+            --sort-by='~createTime' --format='value(name.basename())' \
+          | tail -n +2 \
+          | while read -r version; do
+              gcloud secrets versions disable "$version" \
+                --secret="$SECRET_ID" --project="$PROJECT_ID"
+              echo "Disabled superseded $SECRET_ID version $version."
+            done
+
+      - name: Rotation summary
+        env:
+          REASON: ${{ github.event.inputs.reason }}
+        run: |
+          echo "## Experiment broker token rotation" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Environment: \`$ENVIRONMENT\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Reason: $REASON" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: complete" >> "$GITHUB_STEP_SUMMARY"

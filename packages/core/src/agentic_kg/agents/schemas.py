@@ -372,6 +372,42 @@ class MetricResult(BaseModel):
         return result
 
 
+class ExperimentUsage(BaseModel):
+    """Server-side usage and cost for one brokered Tier 1/2 experiment."""
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    embeddings: int = 0
+    cost_usd: float = 0.0
+    models: list[str] = Field(default_factory=list)
+    over_cap: bool = False
+    caps: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExperimentEvidence(BaseModel):
+    """What an experiment actually measured, and what remains assumed.
+
+    This is the honest split the review gate renders: a Tier 0 result is
+    simulation only; a Tier 1/2 result that ran is real evidence about the named
+    models and datasets. ``assumed`` carries what the script said it simulated or
+    left out. It is recorded in both the evaluation result and the execution
+    provenance so a reviewer cannot read one without the other.
+    """
+
+    tier: int = 0
+    tier_label: str = "simulation only"
+    real_evidence: bool = False
+    requested_tier: int = 0
+    degraded_reason: str = ""
+    models_used: list[str] = Field(default_factory=list)
+    datasets_used: list[str] = Field(default_factory=list)
+    dataset_versions: dict[str, str] = Field(default_factory=dict)
+    measured_on: list[str] = Field(default_factory=list)
+    assumed: list[str] = Field(default_factory=list)
+    usage: Optional[ExperimentUsage] = None
+
+
 class ExecutionProvenance(BaseModel):
     """Reproducibility provenance for a sandboxed experiment run."""
 
@@ -395,6 +431,10 @@ class ExecutionProvenance(BaseModel):
     )
     finished_at: Optional[datetime] = Field(
         default=None, description="UTC finish time"
+    )
+    #: Tier, resources actually used, and usage/cost (ADR-0014).
+    experiment: Optional[ExperimentEvidence] = Field(
+        default=None, description="Experiment tier and evidence provenance"
     )
 
 
@@ -465,6 +505,12 @@ class EvaluationResult(BaseModel):
     )
     execution_provenance: Optional[ExecutionProvenance] = Field(
         default=None, description="Where/how the experiment was executed"
+    )
+    #: Tier, models/datasets actually used, and usage/cost (ADR-0014). A Tier 0
+    #: result is labelled "simulation only"; a Tier 1/2 result that ran is real
+    #: evidence and may reach a ``promising`` verdict.
+    experiment: Optional[ExperimentEvidence] = Field(
+        default=None, description="Experiment tier and evidence"
     )
     output_id: str = Field(
         default="", description="Agent output id for provenance lookup"

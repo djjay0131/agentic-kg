@@ -412,6 +412,108 @@ variable "experiment_job_timeout" {
   default     = 300
 }
 
+# Experiment tiers (ADR-0014) ---------------------------------------------------
+# Tier 0 stays the default. Tier 1 needs the broker token secret plus a network
+# path; Tier 2 also needs the curated datasets bucket. Every value is empty/false
+# by default, so an environment that has not opted in creates nothing and the
+# evaluation degrades to Tier 0.
+
+variable "experiment_broker_url" {
+  description = "Internal broker base URL the worker mints against and the sandbox calls. Empty disables Tier 1."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_audience" {
+  description = "Audience of the experiment identity token the sandbox presents to the broker."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_cidr" {
+  description = "CIDR of the broker's internal endpoint. The experiment VPC gets a TCP/443 egress allow to this range only. Empty creates no rule."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_allowed_models" {
+  description = "Comma-separated broker model allow-list. Empty uses the code default."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_allowed_callers" {
+  description = "Comma-separated service-account emails allowed to call the broker. Empty means the broker accepts any verified caller (not recommended in prod)."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_token_secret_id" {
+  description = "Secret Manager secret id for the broker run-token signing key. The API/worker read it; the sandbox never does."
+  type        = string
+  default     = "EXPERIMENT_BROKER_TOKEN_SECRET"
+}
+
+variable "experiment_broker_token_ttl_seconds" {
+  description = "Lifetime of a minted run token, in seconds."
+  type        = number
+  default     = 1800
+}
+
+variable "experiment_cap_max_requests" {
+  description = "Default per-run brokered request cap (the human may lower it at the gate)."
+  type        = number
+  default     = 40
+}
+
+variable "experiment_cap_max_input_tokens" {
+  description = "Default per-run input-token cap."
+  type        = number
+  default     = 60000
+}
+
+variable "experiment_cap_max_output_tokens" {
+  description = "Default per-run output-token cap."
+  type        = number
+  default     = 20000
+}
+
+variable "experiment_cap_max_usd" {
+  description = "Default per-run USD cap (the human may edit the approved budget)."
+  type        = number
+  default     = 0.5
+}
+
+variable "experiment_cap_wall_clock_seconds" {
+  description = "Default per-run wall-clock cap."
+  type        = number
+  default     = 900
+}
+
+variable "experiment_tier2_timeout_seconds" {
+  description = "Per-tier wall budget for a Tier 2 experiment (the Job timeout must be at least this)."
+  type        = number
+  default     = 1200
+}
+
+variable "experiment_tier2_memory" {
+  description = "Per-tier memory limit for a Tier 2 experiment."
+  type        = string
+  default     = "4Gi"
+}
+
+variable "experiment_datasets_bucket" {
+  description = "Read-only curated datasets bucket. Empty disables Tier 2 dataset downloads (bundled fixtures still work)."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_datasets_prefix" {
+  description = "Object prefix under the datasets bucket the experiment SA may read."
+  type        = string
+  default     = "datasets"
+}
+
 # =============================================================================
 # Nightly pipeline (nightly-pipeline P1, ADR-0008)
 # =============================================================================

@@ -130,13 +130,46 @@ def _apply_proposal_decision(
             "status": WorkflowStatus.REJECTED.value,
         }
 
-    if decision == CheckpointDecision.EDIT and edited_data:
-        # Merge edits into the existing proposal
-        proposal = dict(state.get("proposal") or {})
-        proposal.update(edited_data)
-        return {**state, "proposal": proposal, "proposal_approved": True}
+    experiment = _experiment_config(edited_data)
 
-    return {**state, "proposal_approved": True}
+    if decision == CheckpointDecision.EDIT and edited_data:
+        # Merge edits into the existing proposal. The experiment tier is
+        # workflow state, not part of the proposal text, so it is pulled out.
+        proposal = dict(state.get("proposal") or {})
+        proposal.update(
+            {
+                key: value
+                for key, value in edited_data.items()
+                if key != "experiment"
+            }
+        )
+        update = {"proposal": proposal, "proposal_approved": True}
+
+        if experiment is not None:
+            update["experiment_config"] = experiment
+            update["experiment_requested_tier"] = int(experiment.get("tier") or 0)
+        return {**state, **update}
+
+    update = {"proposal_approved": True}
+    if experiment is not None:
+        update["experiment_config"] = experiment
+        update["experiment_requested_tier"] = int(experiment.get("tier") or 0)
+    return {**state, **update}
+
+
+def _experiment_config(edited_data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The tier/budget block a human approved, if the gate sent one."""
+    if not edited_data:
+        return None
+    nested = edited_data.get("experiment")
+    if isinstance(nested, dict):
+        return dict(nested)
+    if any(
+        key in edited_data
+        for key in ("tier", "experiment_tier", "budget_usd", "models", "datasets")
+    ):
+        return dict(edited_data)
+    return None
 
 
 def _apply_evaluation_review(

@@ -130,10 +130,11 @@ Given a continuation proposal for a research problem, you must:
 3. **Identify Limitations**: What could go wrong or limit the evaluation?
 4. **Verdict**: Is this approach promising, inconclusive, or not_viable?
 
-The code will be executed in a sandboxed Docker container with:
+The code will be executed in an isolated sandbox with:
 - Python 3.12 with numpy, scipy, scikit-learn, pandas
-- No network access
-- 5-minute timeout, 2GB memory limit
+- The experiment tier stated in the user prompt decides network and data access
+  (Tier 0 has none; Tier 1/2 may use only the provided broker/dataset helpers)
+- A per-tier timeout and memory limit (Tier 0 is the historical 5-minute budget)
 - Output captured from stdout/stderr"""
 
 EVALUATION_CODE_PROMPT = """Generate a compact Python evaluation script for this research proposal:
@@ -171,10 +172,14 @@ Return two fields:
        "notes": ["..."]}}
    - Do not print JSON anywhere else and do not print anything after it.
 
-Sandbox constraints (ADR-0009): no network access, no secrets or credentials,
-no filesystem writes outside the working directory, and no subprocesses.
-Use only the standard library plus numpy, scipy, scikit-learn and pandas.
-Prefer a small deterministic simulation over a long training run."""
+{tier_instructions}
+
+Sandbox constraints (ADR-0009/ADR-0014): no general network access, no secrets
+or credentials, no filesystem writes outside the working directory, and no
+subprocesses. Tier 1/2 model and dataset access is ONLY through
+``experiment_io``; everything else uses the standard library plus numpy, scipy,
+scikit-learn and pandas. When no real data is granted, prefer a small
+deterministic simulation over a long training run, and say so in ``notes``."""
 
 # =============================================================================
 # Synthesis Agent Prompts

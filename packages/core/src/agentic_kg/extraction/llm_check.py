@@ -150,6 +150,10 @@ async def _run_code_generation_probe(
         metrics="- throughput",
         datasets="- a synthetic tabular dataset",
         steps="1. Simulate both schedulers. 2. Report throughput.",
+        tier_instructions=(
+            "GRANTED TIER: 0 (offline simulation only). This probe only checks "
+            "that a valid script is returned; do not call any network or model."
+        ),
     )
     try:
         response = await client.structured_extract(

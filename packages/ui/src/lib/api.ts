@@ -318,6 +318,37 @@ export interface WorkflowRecommendation {
   produced_at: string;
 }
 
+export interface ExperimentTierOption {
+  tier: number;
+  label: string;
+  available: boolean;
+  reason: string;
+  default_budget_usd: number;
+  max_requests: number;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  wall_clock_seconds: number;
+  memory: string;
+  models: string[];
+  datasets: string[];
+}
+
+export interface ExperimentDatasetOption {
+  name: string;
+  task: string;
+  version: string;
+  licence: string;
+  bundled: boolean;
+}
+
+export interface ExperimentOptions {
+  default_tier: number;
+  tiers: ExperimentTierOption[];
+  models: string[];
+  datasets: ExperimentDatasetOption[];
+  server_max_usd: number;
+}
+
 export interface WorkflowState {
   run_id: string;
   status: string;
@@ -336,6 +367,8 @@ export interface WorkflowState {
   errors: string[];
   pending_gate?: string | null;
   gate_recommendation?: WorkflowRecommendation | null;
+  experiment_config?: Record<string, unknown> | null;
+  experiment_options?: ExperimentOptions | null;
   lease_until?: string;
   execution_mode?: string;
   dispatch_result?: string;

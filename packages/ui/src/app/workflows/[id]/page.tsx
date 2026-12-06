@@ -79,12 +79,18 @@ export default function WorkflowDetailPage() {
       return { ranked_problems: workflow.ranked_problems };
     }
     if (workflow.current_step === 'approve_proposal') {
-      return { proposal: workflow.proposal };
+      return {
+        proposal: workflow.proposal,
+        experiment_config: workflow.experiment_config,
+        experiment_options: workflow.experiment_options,
+      };
     }
     if (workflow.current_step === 'review_evaluation') {
       return {
         evaluation_result: workflow.evaluation_result,
         recommendation: workflow.gate_recommendation,
+        experiment_config: workflow.experiment_config,
+        experiment_options: workflow.experiment_options,
       };
     }
     return {};

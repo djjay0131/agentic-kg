@@ -79,6 +79,11 @@ class AgentProvenance(BaseModel):
     used_problem_ids: list[str] = Field(default_factory=list)
     used_evidence_ids: list[str] = Field(default_factory=list)
 
+    #: Experiment tier, resources actually used and cost (ADR-0014). Present
+    #: only on an evaluation output; kept on the envelope so the evidence
+    #: travels with the provenance, not just the result body.
+    experiment: dict[str, Any] | None = None
+
     def to_kgps_envelope(self) -> Any:
         """Validate and return the real KGPS ``ProvenanceEnvelope``.
 
@@ -153,6 +158,7 @@ def build_provenance(
     rationale: str | None = None,
     problem_ids: list[str] | None = None,
     trace_id: str | None = None,
+    experiment: dict[str, Any] | None = None,
 ) -> AgentProvenance:
     """Build the envelope for one agent output.
 
@@ -195,6 +201,7 @@ def build_provenance(
         prompt_version=prompt_version,
         used_problem_ids=[str(p) for p in (problem_ids or []) if p],
         used_evidence_ids=evidence,
+        experiment=experiment,
     )
 
 

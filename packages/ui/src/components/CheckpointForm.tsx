@@ -31,6 +31,34 @@ interface ReviewRecommendation {
   confidence?: number | null;
 }
 
+interface ExperimentTierOption {
+  tier: number;
+  label: string;
+  available: boolean;
+  reason: string;
+  default_budget_usd: number;
+  wall_clock_seconds: number;
+  memory: string;
+  models: string[];
+  datasets: string[];
+}
+
+interface ExperimentDatasetOption {
+  name: string;
+  task: string;
+  version: string;
+  licence: string;
+  bundled: boolean;
+}
+
+interface ExperimentOptions {
+  default_tier?: number;
+  tiers?: ExperimentTierOption[];
+  models?: string[];
+  datasets?: ExperimentDatasetOption[];
+  server_max_usd?: number;
+}
+
 function formatMetric(value: number | null | undefined): string {
   return typeof value === 'number' ? value.toFixed(4) : '—';
 }
@@ -182,6 +210,33 @@ function ReviewEvaluationSummary({
   const observations = Array.isArray(evaluation.observations)
     ? (evaluation.observations as unknown[]).map(String)
     : [];
+  const experiment =
+    (evaluation.experiment as Record<string, unknown> | undefined) || undefined;
+  const tierLabel =
+    typeof experiment?.tier_label === 'string'
+      ? experiment.tier_label
+      : 'simulation only';
+  const realEvidence = experiment?.real_evidence === true;
+  const modelsUsed = Array.isArray(experiment?.models_used)
+    ? (experiment?.models_used as unknown[]).map(String)
+    : [];
+  const datasetsUsed = Array.isArray(experiment?.datasets_used)
+    ? (experiment?.datasets_used as unknown[]).map(String)
+    : [];
+  const measuredOn = Array.isArray(experiment?.measured_on)
+    ? (experiment?.measured_on as unknown[]).map(String)
+    : [];
+  const assumed = Array.isArray(experiment?.assumed)
+    ? (experiment?.assumed as unknown[]).map(String)
+    : [];
+  const usage =
+    experiment?.usage && typeof experiment.usage === 'object'
+      ? (experiment.usage as Record<string, unknown>)
+      : null;
+  const degradedReason =
+    typeof experiment?.degraded_reason === 'string'
+      ? experiment.degraded_reason
+      : '';
 
   return (
     <div className="bg-white rounded border p-4 mb-4 space-y-3 text-sm">
@@ -226,6 +281,71 @@ function ReviewEvaluationSummary({
           </p>
         </div>
       )}
+
+      <div
+        className={`rounded p-3 border ${
+          realEvidence
+            ? 'bg-green-50 border-green-200'
+            : 'bg-yellow-50 border-yellow-200'
+        }`}
+      >
+        <p className="text-xs font-semibold uppercase tracking-wide text-gray-600">
+          Experiment evidence
+        </p>
+        <p className="text-gray-800">
+          <span className="font-medium">{tierLabel}</span>
+          {' — '}
+          {realEvidence
+            ? 'measured on real models/data'
+            : 'simulation only; the verdict is capped at inconclusive'}
+        </p>
+        {degradedReason && (
+          <p className="text-orange-700 mt-1">{degradedReason}</p>
+        )}
+        {modelsUsed.length > 0 && (
+          <p className="text-xs text-gray-700 mt-1">
+            Models: {modelsUsed.join(', ')}
+          </p>
+        )}
+        {datasetsUsed.length > 0 && (
+          <p className="text-xs text-gray-700 mt-1">
+            Datasets: {datasetsUsed.join(', ')}
+          </p>
+        )}
+        {usage && (
+          <p className="text-xs text-gray-700 mt-1">
+            Usage: {String(usage.requests ?? 0)} call(s),{' '}
+            {String(usage.input_tokens ?? 0)} input /{' '}
+            {String(usage.output_tokens ?? 0)} output tokens, $
+            {Number(usage.cost_usd ?? 0).toFixed(4)}
+            {usage.over_cap ? ' (cap exceeded)' : ''}
+          </p>
+        )}
+        {measuredOn.length > 0 && (
+          <div className="mt-2">
+            <p className="text-xs font-semibold text-gray-500">Measured on</p>
+            <ul className="list-disc list-inside text-xs text-gray-700">
+              {measuredOn.map((item, index) => (
+                <li key={index}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {assumed.length > 0 && (
+          <div className="mt-2">
+            <p className="text-xs font-semibold text-gray-500">
+              Still assumed
+            </p>
+            <ul className="list-disc list-inside text-xs text-gray-700">
+              {assumed.map((item, index) => (
+                <li key={index} className="break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
 
       {recommendation && (
         <div className="bg-gray-50 border rounded p-3">
@@ -370,6 +490,32 @@ export default function CheckpointForm({
     (data.evaluation_result as Record<string, unknown> | null) || null;
   const recommendation =
     (data.recommendation as ReviewRecommendation | null) || null;
+  const experimentOptions =
+    (data.experiment_options as ExperimentOptions | null) || null;
+  const initialExperiment =
+    (data.experiment_config as Record<string, unknown> | null) || null;
+  const tiers = experimentOptions?.tiers || [];
+  const initialTier =
+    typeof initialExperiment?.tier === 'number'
+      ? (initialExperiment.tier as number)
+      : experimentOptions?.default_tier ?? 0;
+  const [experimentTier, setExperimentTier] = useState<number>(initialTier);
+  const [experimentModels, setExperimentModels] = useState<string[]>(
+    Array.isArray(initialExperiment?.models)
+      ? (initialExperiment?.models as string[])
+      : [],
+  );
+  const [experimentDatasets, setExperimentDatasets] = useState<string[]>(
+    Array.isArray(initialExperiment?.datasets)
+      ? (initialExperiment?.datasets as string[])
+      : [],
+  );
+  const [experimentBudget, setExperimentBudget] = useState<string>(
+    typeof initialExperiment?.budget_usd === 'number'
+      ? String(initialExperiment.budget_usd)
+      : '',
+  );
+  const selectedTier = tiers.find((t) => t.tier === experimentTier) || null;
   const showRetry =
     isReviewEvaluation &&
     Boolean(onRetry) &&
@@ -433,6 +579,134 @@ export default function CheckpointForm({
 
       {isApproveProposal && proposal && <ProposalSummary proposal={proposal} />}
 
+      {isApproveProposal && experimentOptions && (
+        <div className="bg-white rounded border p-4 mb-4 space-y-3 text-sm">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+              Experiment tier &amp; budget
+            </p>
+            <p className="text-xs text-gray-500">
+              Tier 0 simulates offline. Tier 1 uses real models through a metered
+              broker. Tier 2 adds curated real datasets. The chosen budget is a
+              hard USD cap enforced server-side.
+            </p>
+          </div>
+          <div className="space-y-2">
+            {tiers.map((tier) => (
+              <label
+                key={tier.tier}
+                className={`block p-2 border rounded cursor-pointer ${
+                  experimentTier === tier.tier
+                    ? 'border-blue-500 bg-blue-50'
+                    : 'border-gray-200'
+                } ${tier.available ? '' : 'opacity-60'}`}
+              >
+                <input
+                  type="radio"
+                  name="experiment-tier"
+                  className="mr-2"
+                  checked={experimentTier === tier.tier}
+                  onChange={() => {
+                    setExperimentTier(tier.tier);
+                    if (tier.tier >= 1 && experimentModels.length === 0) {
+                      setExperimentModels(tier.models);
+                    }
+                  }}
+                />
+                <span className="font-medium">
+                  Tier {tier.tier} — {tier.label}
+                </span>
+                {!tier.available && (
+                  <span className="ml-2 text-xs text-orange-700">
+                    unavailable: {tier.reason}
+                  </span>
+                )}
+                <span className="ml-2 text-xs text-gray-500">
+                  {tier.wall_clock_seconds}s · {tier.memory}
+                </span>
+              </label>
+            ))}
+          </div>
+
+          {selectedTier && experimentTier >= 1 && (
+            <>
+              <div>
+                <p className="text-xs font-semibold text-gray-500">Models</p>
+                <div className="flex flex-wrap gap-2 mt-1">
+                  {(selectedTier.models.length > 0
+                    ? selectedTier.models
+                    : experimentOptions.models || []
+                  ).map((model) => (
+                    <label key={model} className="text-xs bg-gray-50 border rounded px-2 py-1">
+                      <input
+                        type="checkbox"
+                        className="mr-1"
+                        checked={experimentModels.includes(model)}
+                        onChange={(e) =>
+                          setExperimentModels((current) =>
+                            e.target.checked
+                              ? [...current, model]
+                              : current.filter((m) => m !== model),
+                          )
+                        }
+                      />
+                      {model}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {selectedTier && experimentTier >= 2 && (
+            <div>
+              <p className="text-xs font-semibold text-gray-500">Datasets</p>
+              <div className="flex flex-wrap gap-2 mt-1">
+                {(experimentOptions.datasets || []).map((dataset) => (
+                  <label
+                    key={dataset.name}
+                    className="text-xs bg-gray-50 border rounded px-2 py-1"
+                    title={`${dataset.licence} · ${dataset.version}`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="mr-1"
+                      checked={experimentDatasets.includes(dataset.name)}
+                      onChange={(e) =>
+                        setExperimentDatasets((current) =>
+                          e.target.checked
+                            ? [...current, dataset.name]
+                            : current.filter((d) => d !== dataset.name),
+                        )
+                      }
+                    />
+                    {dataset.name}
+                    <span className="text-gray-400"> ({dataset.licence})</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {experimentTier >= 1 && (
+            <div>
+              <label className="block text-xs font-semibold text-gray-500 mb-1">
+                USD cap
+              </label>
+              <input
+                type="number"
+                min={0}
+                step={0.01}
+                value={experimentBudget}
+                placeholder={`default ${selectedTier?.default_budget_usd ?? 0.5}`}
+                onChange={(e) => setExperimentBudget(e.target.value)}
+                className="w-40 border rounded p-1 text-sm"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {isReviewEvaluation && evaluation && (
         <ReviewEvaluationSummary
           evaluation={evaluation}
@@ -471,10 +745,23 @@ export default function CheckpointForm({
         )}
         <button
           onClick={() => {
-            const editedData = isSelectProblem && selectedProblemId
-              ? { problem_id: selectedProblemId }
-              : undefined;
-            onSubmit('approve', feedback, editedData);
+            const editedData: Record<string, unknown> = {};
+            if (isSelectProblem && selectedProblemId) {
+              editedData.problem_id = selectedProblemId;
+            }
+            if (isApproveProposal) {
+              editedData.experiment = {
+                tier: experimentTier,
+                models: experimentTier >= 1 ? experimentModels : [],
+                datasets: experimentTier >= 2 ? experimentDatasets : [],
+                budget_usd: Number(experimentBudget) || 0,
+              };
+            }
+            onSubmit(
+              'approve',
+              feedback,
+              Object.keys(editedData).length > 0 ? editedData : undefined,
+            );
           }}
           disabled={loading || (isSelectProblem && !selectedProblemId)}
           className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 text-sm font-medium"

@@ -338,6 +338,34 @@ resource "google_secret_manager_secret_version" "api_key_seed" {
   }
 }
 
+# Broker run-token signing key (ADR-0014). Terraform owns the CONTAINER and a
+# PUBLIC placeholder seed only; a generated version is installed by the owner /
+# automated rotation and never enters state. The broker treats the placeholder
+# as "not configured", so a public seed cannot sign a real token.
+resource "google_secret_manager_secret" "experiment_broker_token" {
+  count = var.experiment_broker_url != "" ? 1 : 0
+
+  secret_id = var.experiment_broker_token_secret_id
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "experiment_broker_token_seed" {
+  count = var.experiment_broker_url != "" ? 1 : 0
+
+  secret          = google_secret_manager_secret.experiment_broker_token[0].id
+  secret_data     = "unset-seed-not-a-signing-key"
+  deletion_policy = "ABANDON"
+
+  lifecycle {
+    ignore_changes = [secret_data, enabled]
+  }
+}
+
 # =============================================================================
 # IAM — Cloud Run service account can read secrets
 # =============================================================================
@@ -541,6 +569,99 @@ resource "google_cloud_run_v2_service" "api" {
           name  = "EXPERIMENT_JOB_NAME"
           value = google_cloud_run_v2_job.experiment[0].name
         }
+      }
+
+      # Experiment tiers (ADR-0014). The API/worker mints a short-lived run
+      # token with the signing secret; the sandbox never receives the secret.
+      dynamic "env" {
+        for_each = var.experiment_broker_url != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_URL"
+          value = var.experiment_broker_url
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_broker_audience != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_AUDIENCE"
+          value = var.experiment_broker_audience
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_broker_url != "" ? [1] : []
+        content {
+          name = "EXPERIMENT_BROKER_TOKEN_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.experiment_broker_token[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_allowed_models != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_ALLOWED_MODELS"
+          value = var.experiment_allowed_models
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_broker_allowed_callers != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_ALLOWED_CALLERS"
+          value = var.experiment_broker_allowed_callers
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_datasets_bucket != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_DATASETS_BUCKET"
+          value = var.experiment_datasets_bucket
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_datasets_bucket != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_DATASETS_PREFIX"
+          value = var.experiment_datasets_prefix
+        }
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_REQUESTS"
+        value = tostring(var.experiment_cap_max_requests)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_INPUT_TOKENS"
+        value = tostring(var.experiment_cap_max_input_tokens)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_OUTPUT_TOKENS"
+        value = tostring(var.experiment_cap_max_output_tokens)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_USD"
+        value = tostring(var.experiment_cap_max_usd)
+      }
+
+      env {
+        name  = "EXPERIMENT_WALL_CLOCK_SECONDS"
+        value = tostring(var.experiment_cap_wall_clock_seconds)
+      }
+
+      env {
+        name  = "EXPERIMENT_RUN_TOKEN_TTL_SECONDS"
+        value = tostring(var.experiment_broker_token_ttl_seconds)
       }
 
       env {
@@ -831,6 +952,92 @@ resource "google_cloud_run_v2_job" "ingest" {
           }
         }
 
+        # Experiment tiers (ADR-0014): the worker mints a run token for the
+        # sandbox. The signing secret stays in this identity; the sandbox does
+        # not receive it.
+        dynamic "env" {
+          for_each = var.experiment_broker_url != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_URL"
+            value = var.experiment_broker_url
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_broker_audience != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_AUDIENCE"
+            value = var.experiment_broker_audience
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_broker_url != "" ? [1] : []
+          content {
+            name = "EXPERIMENT_BROKER_TOKEN_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = google_secret_manager_secret.experiment_broker_token[0].secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_allowed_models != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_ALLOWED_MODELS"
+            value = var.experiment_allowed_models
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_BUCKET"
+            value = var.experiment_datasets_bucket
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_PREFIX"
+            value = var.experiment_datasets_prefix
+          }
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_REQUESTS"
+          value = tostring(var.experiment_cap_max_requests)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_INPUT_TOKENS"
+          value = tostring(var.experiment_cap_max_input_tokens)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_OUTPUT_TOKENS"
+          value = tostring(var.experiment_cap_max_output_tokens)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_USD"
+          value = tostring(var.experiment_cap_max_usd)
+        }
+
+        env {
+          name  = "EXPERIMENT_WALL_CLOCK_SECONDS"
+          value = tostring(var.experiment_cap_wall_clock_seconds)
+        }
+
+        env {
+          name  = "EXPERIMENT_RUN_TOKEN_TTL_SECONDS"
+          value = tostring(var.experiment_broker_token_ttl_seconds)
+        }
+
         # Nightly-pipeline P0-4: live Semantic Scholar calls from the Job were
         # unauthenticated and hit the shared anonymous rate-limit pool. The
         # value is added in Secret Manager by the owner (ADR-0007); Terraform
@@ -1024,6 +1231,40 @@ resource "google_storage_bucket_iam_member" "experiment_api_objects" {
   }
 }
 
+# Curated, read-only datasets for Tier 2 (ADR-0014). The experiment SA may read
+# only the datasets prefix. Tiny fixtures are bundled in the image; larger
+# subsets live here and are downloaded with the runtime identity.
+resource "google_storage_bucket" "experiment_datasets" {
+  count = var.experiment_datasets_bucket != "" && var.experiment_bucket != "" ? 1 : 0
+
+  name                        = var.experiment_datasets_bucket
+  location                    = var.region
+  storage_class               = "STANDARD"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_iam_member.deploy_storage_admin,
+  ]
+}
+
+resource "google_storage_bucket_iam_member" "experiment_dataset_reader" {
+  count = var.experiment_datasets_bucket != "" && var.experiment_bucket != "" ? 1 : 0
+
+  bucket = google_storage_bucket.experiment_datasets[0].name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.experiment[0].email}"
+
+  condition {
+    title = "datasets-prefix-only"
+    expression = (
+      "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.experiment_datasets[0].name}/objects/${var.experiment_datasets_prefix}/\")"
+    )
+  }
+}
+
 resource "google_compute_network" "experiments" {
   count = var.experiment_bucket != "" ? 1 : 0
 
@@ -1089,6 +1330,28 @@ resource "google_compute_firewall" "experiment_allow_google_apis" {
   destination_ranges = ["199.36.153.4/30", "199.36.153.8/30"]
 }
 
+# The *only* extra egress path a Tier 1/2 experiment gets: TCP/443 to the
+# broker endpoint's CIDR. It is above the deny-all rule (priority 1000) and
+# scoped to one destination range, so the sandbox still cannot reach Neo4j, the
+# application network or arbitrary internet hosts. Set `experiment_broker_cidr`
+# to the broker's internal/PSC endpoint range; empty creates no rule and Tier 1
+# degrades to Tier 0.
+resource "google_compute_firewall" "experiment_allow_broker" {
+  count = var.experiment_bucket != "" && var.experiment_broker_cidr != "" ? 1 : 0
+
+  name      = "agentic-kg-experiment-allow-broker-${var.env}"
+  network   = google_compute_network.experiments[0].name
+  direction = "EGRESS"
+  priority  = 110
+
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
+  }
+
+  destination_ranges = [var.experiment_broker_cidr]
+}
+
 resource "google_cloud_run_v2_job" "experiment" {
   count = var.experiment_bucket != "" ? 1 : 0
 
@@ -1129,6 +1392,63 @@ resource "google_cloud_run_v2_job" "experiment" {
         env {
           name  = "EXPERIMENT_GCS_ENDPOINT"
           value = "https://private.googleapis.com"
+        }
+
+        # Tier 1/2 coordinates (ADR-0014). The sandbox receives a per-run token
+        # from the worker, never the signing secret or a provider key.
+        env {
+          name  = "EXPERIMENT_DATASETS_DIR"
+          value = "/app/datasets"
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_broker_url != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_URL"
+            value = var.experiment_broker_url
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_broker_audience != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_AUDIENCE"
+            value = var.experiment_broker_audience
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_allowed_models != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_ALLOWED_MODELS"
+            value = var.experiment_allowed_models
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_BUCKET"
+            value = var.experiment_datasets_bucket
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_PREFIX"
+            value = var.experiment_datasets_prefix
+          }
+        }
+
+        env {
+          name  = "EXPERIMENT_TIER2_TIMEOUT_SECONDS"
+          value = tostring(var.experiment_tier2_timeout_seconds)
+        }
+
+        env {
+          name  = "EXPERIMENT_TIER2_MEMORY"
+          value = var.experiment_tier2_memory
         }
       }
 
@@ -1627,6 +1947,90 @@ resource "google_cloud_run_v2_job" "rotate_api_key" {
     google_project_service.apis,
     google_service_account.api_key_rotator,
     google_secret_manager_secret_iam_member.api_key_rotator_version_adder,
+  ]
+}
+
+# Broker run-token signing-key rotation (ADR-0014). Same ADR-0007 rule 2 shape
+# as API_KEY: a dedicated identity with *only* secretVersionAdder generates and
+# stores the key inside GCP. The value never enters state or a workflow.
+resource "google_service_account" "broker_token_rotator" {
+  count = var.experiment_broker_url != "" ? 1 : 0
+
+  account_id   = "broker-token-rotator-${var.env}"
+  display_name = "Experiment broker token rotation (${var.env})"
+  description  = "ADR-0014: generates the run-token signing key inside GCP; never exposed."
+
+  depends_on = [google_project_iam_member.deploy_service_account_admin]
+}
+
+resource "google_secret_manager_secret_iam_member" "broker_token_rotator_version_adder" {
+  count = var.experiment_broker_url != "" ? 1 : 0
+
+  secret_id = google_secret_manager_secret.experiment_broker_token[0].id
+  role      = "roles/secretmanager.secretVersionAdder"
+  member    = "serviceAccount:${google_service_account.broker_token_rotator[0].email}"
+}
+
+resource "google_service_account_iam_member" "deployer_acts_as_broker_token_rotator" {
+  count = var.experiment_broker_url != "" && var.deploy_service_account_email != "" ? 1 : 0
+
+  service_account_id = google_service_account.broker_token_rotator[0].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${var.deploy_service_account_email}"
+}
+
+resource "google_cloud_run_v2_job" "rotate_broker_token" {
+  count = var.experiment_broker_url != "" ? 1 : 0
+
+  name     = "agentic-kg-rotate-broker-token-${var.env}"
+  location = var.region
+
+  template {
+    template {
+      service_account = google_service_account.broker_token_rotator[0].email
+
+      containers {
+        image = "${var.region}-docker.pkg.dev/${var.project_id}/agentic-kg/job:latest"
+        command = [
+          "python", "-m", "agentic_kg.rotate_broker_token_gcp",
+        ]
+
+        resources {
+          limits = {
+            memory = "512Mi"
+            cpu    = "1"
+          }
+        }
+
+        env {
+          name  = "GOOGLE_CLOUD_PROJECT"
+          value = var.project_id
+        }
+        env {
+          name  = "EXPERIMENT_BROKER_TOKEN_SECRET_ID"
+          value = google_secret_manager_secret.experiment_broker_token[0].secret_id
+        }
+      }
+
+      timeout     = "300s"
+      max_retries = 0
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].template[0].containers[0].image,
+      template[0].labels,
+      template[0].annotations,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_service_account.broker_token_rotator,
+    google_secret_manager_secret_iam_member.broker_token_rotator_version_adder,
   ]
 }
 

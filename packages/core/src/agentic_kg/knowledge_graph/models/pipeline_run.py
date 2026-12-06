@@ -81,6 +81,8 @@ class PipelineBudget(BaseModel):
     max_papers: int = 0
     max_llm_usd: float = 0.0
     est_llm_usd: float = 0.0
+    #: Actual brokered experiment spend counted against ``max_llm_usd`` (ADR-0014).
+    experiment_usd: float = 0.0
     stopped_by_budget: bool = False
 
 
