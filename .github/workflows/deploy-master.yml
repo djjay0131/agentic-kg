@@ -63,6 +63,9 @@ jobs:
               - 'packages/api/**'
               - 'packages/core/**'
               - 'docker/Dockerfile.api'
+              # The API/broker image copies config/, so a price-table change
+              # must rebuild it (the broker meters from this file).
+              - 'config/experiment_model_prices.json'
             ui:
               - 'packages/ui/**'
               - 'packages/core/**'
@@ -210,6 +213,23 @@ jobs:
             --image=${{ needs.build.outputs.api_image }} \
             --region=${{ env.REGION }} \
             --update-labels=environment=staging,commit=${{ github.sha }}
+
+      # The broker is a separate service on the same image (ADR-0014
+      # amendment). Roll it only when Tier 1 has been applied, so the code
+      # change that fixes the broker reaches it without a manual gcloud run.
+      - name: Deploy broker service to staging (when Tier 1 is enabled)
+        if: needs.changes.outputs.api == 'true'
+        run: |
+          set -euo pipefail
+          if gcloud run services describe agentic-kg-broker-staging \
+              --region=${{ env.REGION }} >/dev/null 2>&1; then
+            gcloud run services update agentic-kg-broker-staging \
+              --image=${{ needs.build.outputs.api_image }} \
+              --region=${{ env.REGION }} \
+              --update-labels=environment=staging,commit=${{ github.sha }}
+          else
+            echo "::notice::broker service is not deployed (Tier 1 disabled); skipped"
+          fi
 
       - name: Deploy UI to staging
         if: needs.changes.outputs.ui == 'true'

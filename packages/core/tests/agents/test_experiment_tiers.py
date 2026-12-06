@@ -11,6 +11,8 @@ from agentic_kg.agents.experiment_tiers import (
     estimate_cost,
     experiment_options,
     load_manifest,
+    price_table,
+    price_table_path,
     resolve_experiment_request,
     tier_label,
     tier_memory_limit,
@@ -167,3 +169,28 @@ class TestPricingAndBudgets:
         assert tier_label(0) == "simulation only"
         assert "real" in tier_label(1)
         assert "real" in tier_label(2)
+
+
+class TestPriceTableIsData:
+    def test_default_table_comes_from_the_reviewed_file(self):
+        path = price_table_path({})
+        assert path is not None and path.name == "experiment_model_prices.json"
+        table = price_table({})
+        assert set(table) >= {
+            "gpt-6.2-sol",
+            "claude-sonnet-5-5",
+            "text-embedding-3-small",
+        }
+        assert table["gpt-6.2-sol"]["input"] > 0
+
+    def test_missing_file_fails_closed(self, tmp_path):
+        # No data file and no override -> no priced models, so the broker would
+        # reject every model instead of inventing a price.
+        assert price_table({"EXPERIMENT_MODEL_PRICES_FILE": str(tmp_path / "nope.json")}) == {}
+
+    def test_env_override_merges_over_the_file(self):
+        table = price_table(
+            {"EXPERIMENT_MODEL_PRICES": '{"gpt-6.2-sol": {"input": 1, "output": 2}}'}
+        )
+        assert table["gpt-6.2-sol"] == {"input": 1.0, "output": 2.0}
+        assert "text-embedding-3-small" in table

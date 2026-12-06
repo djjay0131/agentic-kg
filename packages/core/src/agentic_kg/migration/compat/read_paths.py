@@ -1157,6 +1157,22 @@ READ_PATHS: tuple[ReadPath, ...] = (
         ),
     ),
     ReadPath(
+        id="agent.experiment_ledger.get",
+        surface="Neo4jLedger.get (broker usage read)",
+        source_file=f"{CORE}/agents/experiment_ledger.py",
+        snippet="MATCH (l:{LABEL_EXPERIMENT_LEDGER} {{uid: $uid}})",
+        labels=("Canon__ExperimentLedger",),
+        relationships=(),
+        properties=("uid",),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Reads one run's broker ledger so the remaining budget is read "
+            "from the durable store, not a process. App-namespace operational "
+            "state beside :Canon__AgentRun (ADR-0004/0005), outside the "
+            "canonical projection parity harness."
+        ),
+    ),
+    ReadPath(
         id="pipeline.research_cycle.get",
         surface="ResearchCycleRepository.get / find_status",
         source_file=f"{CORE}/knowledge_graph/research_cycles.py",

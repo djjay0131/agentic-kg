@@ -43,14 +43,16 @@ TIER_LABELS = {
 #: a deployment that changes its chat model does not silently lose the broker.
 _DEFAULT_MODELS = ("gpt-6.2-sol", "claude-sonnet-5-5", "text-embedding-3-small")
 
-#: USD per 1,000,000 tokens. This is configuration, not a bill: the review gate
-#: shows the estimate and the cycle budget counts it. Override with
-#: ``EXPERIMENT_MODEL_PRICES`` (JSON: ``{"model": {"input": 1.0, "output": 2.0}}``).
-_DEFAULT_PRICES: dict[str, dict[str, float]] = {
-    "gpt-6.2-sol": {"input": 2.50, "output": 10.00},
-    "claude-sonnet-5-5": {"input": 3.00, "output": 15.00},
-    "text-embedding-3-small": {"input": 0.02, "output": 0.0},
-}
+#: The price table is data, not code: ``config/experiment_model_prices.json``.
+#: It records the USD-per-1,000,000-token price for each allow-listed model and
+#: is reviewed with the model allow-list. A model absent from the table is
+#: rejected by the broker (fail closed) rather than guessed at. Override or
+#: extend it with ``EXPERIMENT_MODEL_PRICES`` (JSON: ``{"model": {"input": 1.0,
+#: "output": 2.0}}``) or point at another file with
+#: ``EXPERIMENT_MODEL_PRICES_FILE``.
+_PRICE_TABLE_NAME = "experiment_model_prices.json"
+_PRICE_TABLE_ENV = "EXPERIMENT_MODEL_PRICES"
+_PRICE_TABLE_FILE_ENV = "EXPERIMENT_MODEL_PRICES_FILE"
 
 #: Chat models have an output price; embedding models do not. A model absent
 #: from the price table is rejected rather than guessed at.
@@ -176,13 +178,57 @@ def allowed_models(environ: Mapping[str, str] | None = None) -> list[str]:
     return list(dict.fromkeys(models))
 
 
+def price_table_path(
+    environ: Mapping[str, str] | None = None,
+) -> Optional[Path]:
+    """Locate the checked-in price table, or ``None`` when it is absent."""
+    environ = environ if environ is not None else os.environ
+    explicit = _env(environ, _PRICE_TABLE_FILE_ENV).strip()
+    if explicit:
+        path = Path(explicit)
+        return path if path.is_file() else None
+    beside = Path(__file__).resolve().with_name(_PRICE_TABLE_NAME)
+    if beside.is_file():
+        return beside
+    root = _repo_root()
+    if root is not None:
+        return root / "config" / _PRICE_TABLE_NAME
+    return None
+
+
+def _price_data(environ: Mapping[str, str]) -> dict[str, dict[str, float]]:
+    path = price_table_path(environ)
+    if path is None:
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    prices = parsed.get("prices") if isinstance(parsed, dict) else None
+    if not isinstance(prices, dict):
+        return {}
+    table: dict[str, dict[str, float]] = {}
+    for model, price in prices.items():
+        if isinstance(price, dict):
+            table[str(model)] = {
+                "input": _as_float(price.get("input"), 0.0),
+                "output": _as_float(price.get("output"), 0.0),
+            }
+    return table
+
+
 def price_table(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """The configured per-model price table (USD per 1M tokens)."""
+    """The configured per-model price table (USD per 1M tokens).
+
+    The default is the reviewed data file. An env override is merged on top so
+    an operator can correct one price without editing the file. Unknown models
+    have no entry and the broker refuses them.
+    """
     environ = environ if environ is not None else os.environ
-    table = {model: dict(price) for model, price in _DEFAULT_PRICES.items()}
-    override = _env(environ, "EXPERIMENT_MODEL_PRICES").strip()
+    table = _price_data(environ)
+    override = _env(environ, _PRICE_TABLE_ENV).strip()
     if override:
         try:
             parsed = json.loads(override)

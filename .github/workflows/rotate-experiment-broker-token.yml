@@ -62,7 +62,20 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Skip when Tier 1 is not enabled
+        id: enabled
+        run: |
+          set -euo pipefail
+          if gcloud run jobs describe "agentic-kg-rotate-broker-token-$ENVIRONMENT" \
+              --region="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Broker rotation skipped::Tier 1 is not enabled in $ENVIRONMENT (experiment_tier1_enabled = false); nothing to rotate."
+          fi
+
       - name: Pin the rotation Job at the current job image
+        if: steps.enabled.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           IMAGE="$(gcloud run jobs describe "agentic-kg-ingest-$ENVIRONMENT" \
@@ -73,11 +86,33 @@ jobs:
             --command=python --args=-m,agentic_kg.rotate_broker_token_gcp
 
       - name: Run the in-GCP rotation Job (generates and stores the key)
+        if: steps.enabled.outputs.enabled == 'true'
         run: |
           gcloud run jobs execute "agentic-kg-rotate-broker-token-$ENVIRONMENT" \
             --region="$REGION" --project="$PROJECT_ID" --wait
 
-      - name: Roll the API and ingest Job onto the new secret version
+      # Accept current + previous while a rotation is cut over. The broker reads
+      # the current key from `:latest` (env) and the superseded key from the
+      # `previous` alias, so a token minted just before the rotation still
+      # verifies. This is a metadata-only alias update: no value is read.
+      - name: Point the previous-key alias at the superseded version
+        if: steps.enabled.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          PREVIOUS="$(gcloud secrets versions list "$SECRET_ID" \
+            --project="$PROJECT_ID" --filter='state=ENABLED' \
+            --sort-by='~createTime' --format='value(name.basename())' \
+            | sed -n '2p')"
+          if [ -z "$PREVIOUS" ]; then
+            echo "::notice::no superseded broker key yet; no previous alias to set"
+            exit 0
+          fi
+          gcloud secrets update "$SECRET_ID" --project="$PROJECT_ID" \
+            --update-aliases="previous=$PREVIOUS"
+          echo "Alias previous -> version $PREVIOUS (metadata only)."
+
+      - name: Roll the API, ingest Job and broker onto the new key
+        if: steps.enabled.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           gcloud run services update "agentic-kg-api-$ENVIRONMENT" \
@@ -89,14 +124,27 @@ jobs:
           gcloud run jobs update "agentic-kg-ingest-$ENVIRONMENT" \
             --region="$REGION" --project="$PROJECT_ID" \
             --update-labels=broker-token-rotated=${{ github.run_id }}
+          # The broker service restarts so it reloads the current key and the
+          # new `previous` alias. Absent while Tier 1 is disabled.
+          if gcloud run services describe "agentic-kg-broker-$ENVIRONMENT" \
+              --region="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1; then
+            gcloud run services update "agentic-kg-broker-$ENVIRONMENT" \
+              --region="$REGION" --project="$PROJECT_ID" \
+              --update-labels=broker-token-rotated=${{ github.run_id }}
+          else
+            echo "::notice::broker service is not deployed; skipped its roll"
+          fi
 
+      # Keep the current and the previous version enabled so the alias stays
+      # resolvable; disable only versions older than the previous.
       - name: Disable the superseded secret versions
+        if: steps.enabled.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           gcloud secrets versions list "$SECRET_ID" \
             --project="$PROJECT_ID" --filter='state=ENABLED' \
             --sort-by='~createTime' --format='value(name.basename())' \
-          | tail -n +2 \
+          | tail -n +3 \
           | while read -r version; do
               gcloud secrets versions disable "$version" \
                 --secret="$SECRET_ID" --project="$PROJECT_ID"

@@ -48,6 +48,10 @@ why, and the review gate labels the result "simulation only".
 
 ### The broker is an endpoint on the API, not a new service
 
+> **Superseded 2026-12-06.** The broker is now its own internal-only service,
+> not a router on the API; see the Amendment below for why and for the concrete
+> network path. This section records the original decision.
+
 The broker is mounted on the existing API service under
 `/internal/experiments/broker/*`. The reason is the network path and the
 credentials:
@@ -95,10 +99,12 @@ maxima, so a compromised worker cannot mint an unbounded budget. Every accepted
 call is logged as `run_id`, `model`, token counts, cost and cumulative usage.
 Prompts are not logged; they are the only egress and are bounded by the caps.
 
-The ledger is in-memory per broker instance and the broker service is pinned to a
-single instance for now. A durable multi-instance ledger is a named follow-up;
-until then the cap is authoritative only if the broker does not scale out. This
-is recorded honestly rather than claimed.
+The ledger is **durable** (amended 2026-12-06; see the Amendment below). One
+`:Canon__ExperimentLedger` node per run lives in the same application namespace
+as `:Canon__AgentRun`. Each call atomically *reserves* its projected cost before
+the provider call and *settles* the actual usage after it; a reservation that
+would cross a cap is rejected. Two API instances therefore cannot both spend the
+same remaining budget, and a restart does not forget spend.
 
 ### Datasets are curated, versioned and read-only
 
@@ -239,7 +245,7 @@ another token, read another run's data, or call any other service.
 
 - One new secret, one new egress path, one new bucket/grant and new env are
   required from the owner before Tier 1/2 work.
-- The broker's in-memory ledger is single-instance until a durable ledger lands.
+- The ledger adds one Neo4j node per run in the application namespace; it is durable across instances and restarts.
 - Provider prices are a configured estimate, not a bill.
 
 ### Risks
@@ -266,29 +272,122 @@ another token, read another run's data, or call any other service.
 
 ## Owner actions (exact)
 
-`terraform apply` is required before Tier 1/2 are live; nothing in this PR is
-applied. The apply must:
+After the amendment the owner action is **one reviewed switch per tier**; the
+step-by-step procedure is
+`docs/operations/enable-real-experiments-runbook.md`. In outline:
 
-1. create Secret `EXPERIMENT_BROKER_TOKEN_SECRET` and run the generated-key
-   rotation. Terraform seeds the container with the public placeholder
-   `unset-seed-not-a-signing-key`, which the broker treats as "not configured",
-   and creates `agentic-kg-rotate-broker-token-<env>` (identity with only
-   `secretVersionAdder`). Run `rotate-experiment-broker-token.yml` to install a
-   generated version (ADR-0007 automation; the value never enters state or a
-   workflow), then set `experiment_broker_url`;
-2. grant `roles/secretmanager.secretAccessor` on that secret to the API service
-   identity and the workflow/ingest Job identity (never the experiment SA);
-3. add the experiment VPC egress allow to the broker endpoint (scoped, TCP 443);
-4. create the datasets bucket + read-only `objectViewer` grant for the
-   experiment SA scoped to the datasets prefix;
-5. set `EXPERIMENT_BROKER_URL`, `EXPERIMENT_BROKER_AUDIENCE`,
-   `EXPERIMENT_ALLOWED_MODELS`, `EXPERIMENT_DATASETS_*` and the tier caps on the
-   API and the workflow Job;
-6. keep the experiment Job's time/memory within the tier maxima (Tier 2 needs a
-   longer Job timeout than the current 300 s).
+1. set `experiment_tier1_enabled = true` (and, for Tier 2,
+   `experiment_tier2_enabled = true` plus the datasets bucket) and apply. This
+   creates the dedicated internal broker service, its identity, the scoped
+   secret/provider/Neo4j grants, the experiment-SA `run.invoker` grant, the
+   signing-secret container and rotation Job, and the private
+   `*.<region>.run.app` DNS zone. The plan is add/change only, 0 destroy;
+2. run `rotate-experiment-broker-token.yml` to install a generated signing
+   version (the broker refuses the public placeholder seed). The broker accepts
+   the current and the previous version for the token TTL;
+3. run `sandbox-check` in the ingest Job and read the Tier 1/Tier 2 probe
+   verdicts. `skipped` means the infrastructure is not present; the deploy is
+   not green on a capability it did not exercise;
+4. the tier is then available at `approve_proposal`, where a human still picks
+   the tier and USD cap. To make it the default for unattended cycles set
+   `experiment_default_tier`.
 
 Until the apply, `sandbox-check` reports the Tier 1/2 probes as `skipped` and an
 evaluation that requests them degrades to Tier 0 with the reason recorded.
+
+## Amendment 2026-12-06 — durable ledger, a concrete network path, and one switch
+
+PR #175 shipped the tiers disabled by default. Two gaps stopped the owner from
+enabling them safely; this amendment closes both and makes enabling a single
+reviewed apply.
+
+### 1. The ledger is durable and atomic
+
+The in-memory, single-instance ledger is replaced by
+`:Canon__ExperimentLedger` in the Neo4j application namespace (beside
+`:Canon__AgentRun`; never canonical graph content). The broker calls
+`reserve(run_id, projected_cost, caps)` before the provider call and
+`settle(run_id, actual_usage)` after it. Reserve is a single Cypher
+check-and-increment: it locks the run node, tests every cap against **settled +
+reserved** spend, and only then increments the reservation. Consequently:
+
+- two broker instances racing the same run cannot both pass a cap;
+- a restart or scale-out does not lose the per-run request/token/USD totals;
+- an over-cap provider response is settled and marks the run `over_cap`, so
+  every later call is refused;
+- a provider failure releases the reservation, so spend that never happened
+  does not block later calls.
+
+The run token still names exactly one `run_id`; the ledger is the source of
+truth for the remaining budget, not the token. Token replay within its TTL can
+only spend that run's remaining budget, and expiry is enforced.
+
+### 2. The network path is a dedicated internal broker over Private Google Access
+
+Of the three candidates, this amendment chooses **(b), a dedicated broker Cloud
+Run service**:
+
+- **(a) the API's `*.run.app` URL** was rejected. The API's ingress is public
+  today because the deploy smoke/E2E checks call it from GitHub Actions;
+  switching it to `internal` would break those checks, and narrowing only some
+  routes is not an ingress setting.
+- **(c) PSC** was rejected as unnecessary infrastructure for one service.
+- **(b)** keeps the broker's provider credential and signing secret off the
+  user-facing API, gives it its own service account, and lets ingress be
+  internal-only with a single machine caller.
+
+The path is concrete:
+
+- the broker runs the same image with only `agentic_kg_api.broker_app:app`
+  mounted, as service `agentic-kg-broker-<env>`, ingress
+  `INGRESS_TRAFFIC_INTERNAL_ONLY`;
+- the broker identity `agentic-kg-broker-<env>` holds only: `secretAccessor` on
+  the signing secret, the provider keys and the Neo4j credential (for the
+  ledger), and `compute.networkUser` on the application subnet;
+- the experiment service account gets `roles/run.invoker` on exactly that
+  service; the workflow/ingest identity also gets `run.invoker` because it
+  mints the token, reads the authoritative usage, and runs the deploy
+  `sandbox-check` probe. Both already hold the signing secret, so neither gains
+  a capability it did not have; the run token is what bounds spend. The
+  ID-token audience on both sides is the service's deterministic
+  `https://SERVICE-PROJECT_NUMBER.REGION.run.app` URL;
+- the experiment VPC keeps its deny-all egress and its existing Private Google
+  Access allow; a private DNS zone resolves `*.<region>.run.app` to
+  `private.googleapis.com`, so the Job reaches the broker without a public
+  route and without a new firewall range. IAM, not address range, is what
+  limits the Job to this one service.
+
+The experiment VPC still has no route to Neo4j or the application network, and
+the user-facing API is unchanged *except* that it no longer mounts the broker
+router. `experiment_broker_cidr` remains only as an optional future PSC path
+and is empty by default.
+
+### 3. Rotation accepts current + previous, and never uses the seed
+
+The signing secret is still created only by Terraform (container + unusable
+public placeholder seed) and installed only by the automated rotation Job,
+which generates it in-process. The broker refuses the placeholder as a signing
+key. Rotation keeps the current and the previous version enabled and maintains
+a `previous` Secret Manager alias (metadata only); the broker loads the current
+key from `:latest` and the previous key through the alias, so a token minted
+just before a rotation still verifies for its short TTL. Versions older than
+the previous are disabled. No token is logged and none is stored in
+`EvaluationResult` or the provenance envelope.
+
+### 4. One switch per tier
+
+`experiment_tier1_enabled` creates and wires the broker, its identity, its
+scoped grants and the private DNS zone; `experiment_tier2_enabled` also exposes
+the curated-read-only dataset store. Both default to `false`. The exact
+enablement order (apply, rotate, sandbox-check, read the probes) is in
+`docs/operations/enable-real-experiments-runbook.md`.
+
+### 5. Prices are data
+
+The per-model price table is `config/experiment_model_prices.json`, reviewed
+with the model allow-list. A model with no entry is rejected (fail closed)
+rather than priced at zero; an operator can override a single price with
+`EXPERIMENT_MODEL_PRICES` without editing the file.
 
 ## Related Documents
 

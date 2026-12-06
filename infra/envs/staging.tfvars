@@ -70,6 +70,15 @@ experiment_job_memory  = "2Gi"
 experiment_job_cpu     = "1"
 experiment_job_timeout = 300
 
+# Real experiment tiers (ADR-0014 amendment). Both are OFF here: this PR is
+# disabled-by-default scaffolding. Enable Tier 1 in one reviewed apply (it
+# creates the internal broker, its identity, scoped secret/network grants and
+# the private *.run.app DNS zone), then follow
+# docs/operations/enable-real-experiments-runbook.md. Tier 2 also needs the
+# curated-datasets bucket and a longer experiment_job_timeout.
+experiment_tier1_enabled = false
+experiment_tier2_enabled = false
+
 # Nightly pipeline (nightly-pipeline P1, ADR-0008). Enabled for staging only;
 # creates the runs bucket, the nightly SA, the nightly Cloud Run Job, the
 # Cloud Workflows workflow and the 02:30 America/New_York Cloud Scheduler job.

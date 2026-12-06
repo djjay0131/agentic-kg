@@ -1,0 +1,20 @@
+{
+  "as_of": "2026-12-06",
+  "unit": "USD per 1,000,000 tokens",
+  "source": "https://platform.openai.com/docs/pricing (checked 2026-12-06): gpt-6.2-sol standard $2.00 input / $10.00 output, text-embedding-3-small $0.02 input. https://www.anthropic.com/pricing (checked 2026-12-06): Sonnet 5.5 $2.00 input / $10.00 output. These are configured estimates, not a bill.",
+  "note": "Data, not code. Add a model here only together with a price; the broker refuses any allow-listed model that has no entry (fail closed). An operator may override a single price with EXPERIMENT_MODEL_PRICES without editing this file.",
+  "prices": {
+    "gpt-6.2-sol": {
+      "input": 2.0,
+      "output": 10.0
+    },
+    "claude-sonnet-5-5": {
+      "input": 2.0,
+      "output": 10.0
+    },
+    "text-embedding-3-small": {
+      "input": 0.02,
+      "output": 0.0
+    }
+  }
+}

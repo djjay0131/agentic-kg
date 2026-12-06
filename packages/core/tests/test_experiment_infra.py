@@ -140,3 +140,132 @@ class TestExperimentImage:
         assert "needs.changes.outputs.experiment == 'true'" in deploy
         # The Job is rolled on every deploy, independent of the build flag.
         assert "gcloud run jobs update agentic-kg-experiment-staging" in deploy
+
+
+class TestBrokerNetworkAndIdentityPath:
+    """The concrete Tier 1 path: a dedicated internal broker over PGA (ADR-0014).
+
+    These pin the choice so a later edit cannot silently widen it: the broker is
+    a separate internal-only service, only the experiment SA may invoke it, the
+    experiment VPC resolves *.run.app to the Private Google Access VIP, and the
+    tier switches are off by default.
+    """
+
+    def test_broker_is_a_separate_internal_only_service(self, main_tf):
+        block = main_tf.split(
+            'resource "google_cloud_run_v2_service" "experiment_broker"', 1
+        )[1].split('\n}\n', 1)[0]
+        assert 'ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"' in block
+        assert "agentic_kg_api.broker_app:app" in block
+        assert "google_service_account.experiment_broker[0].email" in block
+        # It reads the signing secret, provider keys and the Neo4j credential
+        # for the ledger -- not the API's whole configuration.
+        assert "experiment_broker_token[0].secret_id" in block
+        assert "OPENAI_API_KEY" in block
+        assert "NEO4J_PASSWORD" in block
+
+    def test_only_machine_identities_may_invoke_the_broker(self, main_tf):
+        sandbox = main_tf.split(
+            'resource "google_cloud_run_v2_service_iam_member" "experiment_broker_invoker"',
+            1,
+        )[1].split('\n}\n', 1)[0]
+        assert 'role     = "roles/run.invoker"' in sandbox
+        assert "google_service_account.experiment[0].email" in sandbox
+        assert "allUsers" not in sandbox
+
+        # The worker identity reads authoritative usage and runs the deploy
+        # probe; it already holds the signing secret.
+        worker = main_tf.split(
+            'resource "google_cloud_run_v2_service_iam_member" "experiment_broker_worker_invoker"',
+            1,
+        )[1].split('\n}\n', 1)[0]
+        assert 'role     = "roles/run.invoker"' in worker
+        assert "compute@developer.gserviceaccount.com" in worker
+
+        # Neither invoker grant is public.
+        assert "allUsers" not in sandbox and "allUsers" not in worker
+
+    def test_broker_identity_has_no_project_level_iam(self, main_tf):
+        for block in main_tf.split('resource "google_project_iam_member"')[1:]:
+            block = block.split("\n}\n", 1)[0]
+            assert "google_service_account.experiment_broker" not in block
+
+    def test_broker_identity_is_scoped_to_the_one_subnet(self, main_tf):
+        block = main_tf.split(
+            'resource "google_compute_subnetwork_iam_member" "experiment_broker_network_user"',
+            1,
+        )[1].split("\n}\n", 1)[0]
+        assert 'role       = "roles/compute.networkUser"' in block
+        assert "data.google_compute_subnetwork.neo4j.id" in block
+
+    def test_experiment_vpc_resolves_run_app_to_pga(self, main_tf):
+        zone = main_tf.split(
+            'resource "google_dns_managed_zone" "experiment_run_app"', 1
+        )[1].split('\n}\n', 1)[0]
+        assert 'dns_name    = "${var.region}.run.app."' in zone
+        assert 'visibility  = "private"' in zone
+        assert "google_compute_network.experiments[0]" in zone
+
+        record = main_tf.split(
+            'resource "google_dns_record_set" "experiment_run_app"', 1
+        )[1].split('\n}\n', 1)[0]
+        assert 'type         = "CNAME"' in record
+        assert '"private.googleapis.com."' in record
+
+    def test_the_network_path_does_not_widen_the_firewall(self, main_tf):
+        # The chosen path reuses the existing Private Google Access allow. The
+        # optional PSC rule stays empty by default; no 0.0.0.0/0 egress allow.
+        allow = main_tf.split(
+            'resource "google_compute_firewall" "experiment_allow_google_apis"', 1
+        )[1].split("}\n\nresource", 1)[0]
+        assert "199.36.153.4/30" in allow
+        assert "199.36.153.8/30" in allow
+        assert "0.0.0.0/0" not in allow
+
+    def test_tier_flags_are_off_by_default(self):
+        variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(encoding="utf-8")
+        for name in ("experiment_tier1_enabled", "experiment_tier2_enabled"):
+            block = variables.split(f'variable "{name}"', 1)[1].split("\n}", 1)[0]
+            assert "default     = false" in block
+        staging = _STAGING_TFVARS.read_text(encoding="utf-8")
+        assert "experiment_tier1_enabled = false" in staging
+        assert "experiment_tier2_enabled = false" in staging
+
+    def test_broker_url_is_wired_from_the_service_not_a_hand_set_cidr(self, main_tf):
+        assert "local.experiment_broker_url" in main_tf
+        # The old placeholder CIDR is no longer the enable switch.
+        assert 'count = local.experiment_tier1_enabled ? 1 : 0' in main_tf
+
+
+class TestBrokerTokenRotation:
+    _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "rotate-experiment-broker-token.yml"
+
+    def test_rotation_accepts_current_plus_previous(self):
+        workflow = self._WORKFLOW.read_text(encoding="utf-8")
+        # The superseded key stays resolvable through an alias; the broker
+        # reads it. Only versions older than the previous are disabled.
+        assert "--update-aliases" in workflow
+        assert "tail -n +3" in workflow
+        assert "previous" in workflow
+
+    def test_rotation_skips_when_tier_one_is_disabled(self):
+        workflow = self._WORKFLOW.read_text(encoding="utf-8")
+        assert "steps.enabled.outputs.enabled == 'true'" in workflow
+        assert "Tier 1 is not enabled" in workflow
+
+    def test_rotation_never_reads_a_secret_value(self):
+        workflow = self._WORKFLOW.read_text(encoding="utf-8")
+        # Metadata commands only: list/update labels, add/disable versions.
+        assert "versions access" not in workflow
+        assert "secrets versions access" not in workflow
+        assert "gcloud secrets versions access" not in workflow
+
+    def test_deploy_rolls_the_broker_image_when_it_exists(self):
+        deploy = (
+            _REPO_ROOT / ".github" / "workflows" / "deploy-master.yml"
+        ).read_text(encoding="utf-8")
+        assert "Deploy broker service to staging (when Tier 1 is enabled)" in deploy
+        # It is the same API image, and it is guarded so a Tier-0 deployment
+        # does not require a broker that Terraform has not created.
+        assert "agentic-kg-broker-staging" in deploy
+        assert "needs.build.outputs.api_image" in deploy
