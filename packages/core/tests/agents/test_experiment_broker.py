@@ -8,9 +8,11 @@ that runs in production.
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from agentic_kg.agents.experiment_broker import (
+    TOKEN_SECRET_PLACEHOLDER,
     BrokerAuthError,
     BrokerCapExceeded,
     BrokerModelNotAllowed,
@@ -316,3 +318,195 @@ class TestAccounting:
         # The log line still names the run, model and cost.
         payload = json.dumps([record.getMessage() for record in caplog.records])
         assert "run-1" in payload and MODEL in payload
+
+
+class TestSigningKeyRotation:
+    def test_placeholder_seed_is_never_a_signing_key(self):
+        claims = RunTokenClaims(run_id="r", experiment_id="e", tier=1)
+        with pytest.raises(BrokerUnavailable):
+            sign_run_token(claims, TOKEN_SECRET_PLACEHOLDER)
+        # A token signed with a real key cannot be verified with the seed.
+        with pytest.raises(BrokerUnavailable):
+            verify_run_token(_token(), TOKEN_SECRET_PLACEHOLDER, now=1_000)
+
+    def test_broker_refuses_the_placeholder(self):
+        service = BrokerService(
+            secret=TOKEN_SECRET_PLACEHOLDER,
+            provider=FakeProvider(),
+            prices=PRICES,
+            ledger=InMemoryLedger(),
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        with pytest.raises(BrokerUnavailable) as exc:
+            service.chat(
+                _token(),
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                caller=CALLER,
+            )
+        assert exc.value.code == "no_signing_secret"
+
+    def test_previous_key_still_verifies_during_rotation(self):
+        old, new = "old-signing-secret", "new-signing-secret"
+        token = mint_run_token(
+            run_id="run-1",
+            experiment_id="exp-1",
+            tier=1,
+            models=[MODEL],
+            datasets=[],
+            caps={"max_requests": 2, "max_usd": 1.0},
+            secret=old,
+            now=1_000,
+            ttl_seconds=600,
+        )
+        rotated = BrokerService(
+            secret=new,
+            previous_secrets=[old],
+            provider=FakeProvider(input_tokens=10, output_tokens=5),
+            prices=PRICES,
+            ledger=InMemoryLedger(),
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        result = rotated.chat(
+            token,
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            caller=CALLER,
+        )
+        assert result["content"] == "ok"
+
+        # After the previous version is retired the same token is refused, so a
+        # token never outlives the current-or-previous window.
+        current_only = BrokerService(
+            secret=new,
+            provider=FakeProvider(),
+            prices=PRICES,
+            ledger=InMemoryLedger(),
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        with pytest.raises(BrokerAuthError) as exc:
+            current_only.verify(token, caller=CALLER)
+        assert exc.value.code == "token_bad_signature"
+
+
+class TestDurableLedgerConcurrency:
+    def test_two_broker_instances_share_one_ledger_and_cannot_both_pass(self):
+        ledger = InMemoryLedger()  # stands in for the shared Neo4j store
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+        lock = threading.Lock()
+
+        def broker(reply: str) -> BrokerService:
+            return BrokerService(
+                secret=SECRET,
+                provider=FakeProvider(reply=reply, input_tokens=10, output_tokens=5),
+                prices=PRICES,
+                ledger=ledger,
+                caller_allowlist={CALLER},
+                clock=lambda: 1_000.0,
+            )
+
+        first, second = broker("first"), broker("second")
+
+        def call(service: BrokerService) -> None:
+            barrier.wait(timeout=5)
+            try:
+                service.chat(
+                    _token(caps={"max_requests": 1, "max_usd": 1.0}),
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "race"}],
+                    caller=CALLER,
+                )
+                outcome = "ok"
+            except BrokerCapExceeded as exc:
+                outcome = exc.code
+            with lock:
+                outcomes.append(outcome)
+
+        threads = [
+            threading.Thread(target=call, args=(first,)),
+            threading.Thread(target=call, args=(second,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert sorted(outcomes) == ["cap_requests", "ok"]
+
+    def test_usage_is_read_from_the_shared_store(self):
+        ledger = InMemoryLedger()
+        one = BrokerService(
+            secret=SECRET,
+            provider=FakeProvider(input_tokens=10, output_tokens=5),
+            prices=PRICES,
+            ledger=ledger,
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        two = BrokerService(
+            secret=SECRET,
+            provider=FakeProvider(input_tokens=10, output_tokens=5),
+            prices=PRICES,
+            ledger=ledger,
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        token = _token()
+        one.chat(
+            token,
+            model=MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            caller=CALLER,
+        )
+        # The second instance did not make the call but sees the spend: the
+        # store, not the process, is the source of truth for remaining budget.
+        assert two.usage(token, caller=CALLER)["requests"] == 1
+
+    def test_out_of_cap_reservation_does_not_leave_reserved_spend(self):
+        # A provider failure releases the reservation, so a later call is not
+        # blocked by spend that never happened.
+        ledger = InMemoryLedger()
+        failing = BrokerService(
+            secret=SECRET,
+            provider=FakeProvider(fail=True),
+            prices=PRICES,
+            ledger=ledger,
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        token = _token(caps={"max_requests": 1, "max_usd": 1.0})
+        with pytest.raises(Exception):
+            failing.chat(
+                token,
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                caller=CALLER,
+            )
+        usage = ledger.get("run-1")
+        assert usage.reserved_requests == 0
+        assert usage.requests == 0
+
+
+class TestTokenIsNotEvidence:
+    def test_run_token_is_not_logged_or_returned(self, caplog):
+        service = _service()
+        token = _token()
+        with caplog.at_level("INFO", logger="agentic_kg.agents.experiment_broker"):
+            response = service.chat(
+                token,
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                caller=CALLER,
+            )
+        assert token not in caplog.text
+        assert token not in json.dumps(response)
+
+    def test_usage_does_not_echo_the_token(self):
+        service = _service()
+        token = _token()
+        usage = service.usage(token, caller=CALLER)
+        assert token not in json.dumps(usage)

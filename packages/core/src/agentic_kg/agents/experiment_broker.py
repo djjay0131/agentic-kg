@@ -13,9 +13,11 @@ lazily. The API mounts :class:`BrokerService` behind
 ``/internal/experiments/broker/*`` (see
 ``agentic_kg_api.routers.experiment_broker``).
 
-Known limitation, stated rather than hidden: the default ledger is in-memory per
-process. The broker is pinned to one instance so the cap is authoritative; a
-durable multi-instance ledger is a named follow-up (ADR-0014).
+The default :class:`InMemoryLedger` is process-local (tests, local runs). The
+deployed broker uses :class:`agentic_kg.agents.experiment_ledger.Neo4jLedger`,
+which atomically reserves projected spend before a provider call and settles the
+actual usage after it, so caps hold across Cloud Run instances and restarts
+(ADR-0014 amendment).
 """
 
 from __future__ import annotations
@@ -27,13 +29,13 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from agentic_kg.agents.experiment_tiers import (
     TOKEN_SECRET_PLACEHOLDER,
-    estimate_cost,
     is_embedding_model,
 )
 from agentic_kg.agents.experiment_tiers import (
@@ -185,13 +187,29 @@ class RunTokenClaims:
         )
 
 
-def _require_secret(secret: str | None) -> str:
-    if not secret or secret == TOKEN_SECRET_PLACEHOLDER:
+def _normalise_secrets(secret: str | Sequence[str] | None) -> list[str]:
+    """Every usable signing key, dropping empty and the public placeholder.
+
+    The broker accepts the current *and* the previous rotated key so a
+    rotation does not invalidate a token minted seconds earlier. The
+    placeholder is never a signing key: it is in the repository.
+    """
+    candidates = [secret] if isinstance(secret, str) else list(secret or [])
+    return [
+        item
+        for item in candidates
+        if item and item != TOKEN_SECRET_PLACEHOLDER
+    ]
+
+
+def _require_secret(secret: str | Sequence[str] | None) -> str:
+    secrets = _normalise_secrets(secret)
+    if not secrets:
         raise BrokerUnavailable(
             "the broker run-token signing secret is not configured",
             code="no_signing_secret",
         )
-    return secret
+    return secrets[0]
 
 
 def sign_run_token(
@@ -216,12 +234,21 @@ def sign_run_token(
 
 def verify_run_token(
     token: str,
-    secret: str,
+    secret: str | Sequence[str],
     *,
     now: int | None = None,
 ) -> RunTokenClaims:
-    """Verify signature and expiry; raise ``BrokerAuthError`` on any defect."""
-    secret = _require_secret(secret)
+    """Verify signature and expiry; raise ``BrokerAuthError`` on any defect.
+
+    ``secret`` may be a sequence: the current key and the previous rotated key.
+    A token signed with any accepted key is valid; the placeholder never is.
+    """
+    secrets = _normalise_secrets(secret)
+    if not secrets:
+        raise BrokerUnavailable(
+            "the broker run-token signing secret is not configured",
+            code="no_signing_secret",
+        )
     if not token or token.count(".") != 2:
         raise BrokerAuthError("malformed run token", code="token_malformed")
     version, payload, signature = token.split(".", 2)
@@ -230,16 +257,19 @@ def verify_run_token(
             f"unsupported run token version {version!r}", code="token_version"
         )
     signing_input = f"{version}.{payload}".encode("ascii")
-    expected = hmac.new(
-        secret.encode("utf-8"), signing_input, hashlib.sha256
-    ).digest()
     try:
         provided = _b64decode(signature)
     except (ValueError, binascii.Error) as exc:
         raise BrokerAuthError(
             "malformed run token signature", code="token_malformed"
         ) from exc
-    if not hmac.compare_digest(expected, provided):
+    if not any(
+        hmac.compare_digest(
+            hmac.new(key.encode("utf-8"), signing_input, hashlib.sha256).digest(),
+            provided,
+        )
+        for key in secrets
+    ):
         raise BrokerAuthError("run token signature is invalid", code="token_bad_signature")
     try:
         claims_data = json.loads(_b64decode(payload))
@@ -285,7 +315,14 @@ def mint_run_token(
 
 @dataclass
 class Usage:
-    """Cumulative usage for one run."""
+    """Cumulative usage for one run.
+
+    ``requests``/``*_tokens``/``cost_usd`` are **settled** (provider calls that
+    returned). The ``reserved_*`` counters are in-flight calls that have passed
+    the cap check but whose provider call has not returned yet. A cap check
+    uses both, so two concurrent calls cannot both spend the same remaining
+    budget. The store is the source of truth; this object is a snapshot.
+    """
 
     requests: int = 0
     input_tokens: int = 0
@@ -296,6 +333,26 @@ class Usage:
     over_cap: bool = False
     started_at: float = 0.0
     last_call_at: float = 0.0
+    reserved_requests: int = 0
+    reserved_input_tokens: int = 0
+    reserved_output_tokens: int = 0
+    reserved_cost_usd: float = 0.0
+
+    @property
+    def effective_requests(self) -> int:
+        return self.requests + self.reserved_requests
+
+    @property
+    def effective_input_tokens(self) -> int:
+        return self.input_tokens + self.reserved_input_tokens
+
+    @property
+    def effective_output_tokens(self) -> int:
+        return self.output_tokens + self.reserved_output_tokens
+
+    @property
+    def effective_cost_usd(self) -> float:
+        return self.cost_usd + self.reserved_cost_usd
 
     def add(
         self,
@@ -319,23 +376,232 @@ class Usage:
         self.last_call_at = now
 
 
+@dataclass(frozen=True)
+class Reservation:
+    """What one call is about to spend, held against the cap until it settles.
+
+    ``requests`` is 1 for one provider call. ``cost_usd`` is the projected cost
+    from the configured price table, so a USD cap is checked before the call.
+    """
+
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    requests: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+_CAP_EPSILON = 1e-9
+
+
+def cap_violation(
+    usage: Usage, caps: BrokerCaps, reservation: Reservation
+) -> str | None:
+    """Return the first cap ``reservation`` would exceed, else ``None``."""
+    if usage.over_cap:
+        return "cap_already_exceeded"
+    if usage.effective_requests + reservation.requests > caps.max_requests:
+        return "cap_requests"
+    if usage.effective_input_tokens + reservation.input_tokens > caps.max_input_tokens:
+        return "cap_input_tokens"
+    if (
+        usage.effective_output_tokens + reservation.output_tokens
+        > caps.max_output_tokens
+    ):
+        return "cap_output_tokens"
+    if usage.effective_cost_usd + reservation.cost_usd > caps.max_usd + _CAP_EPSILON:
+        return "cap_usd"
+    return None
+
+
+def cap_error(
+    reason: str,
+    caps: BrokerCaps,
+    usage: Usage,
+    reservation: Reservation,
+) -> BrokerCapExceeded:
+    """Build the stable ``BrokerCapExceeded`` for a violation reason."""
+    messages = {
+        "cap_already_exceeded": (
+            "this run already exceeded a cap; further calls are refused"
+        ),
+        "cap_requests": f"request cap of {caps.max_requests} reached",
+        "cap_input_tokens": (
+            f"input-token cap of {caps.max_input_tokens} would be exceeded"
+        ),
+        "cap_output_tokens": (
+            f"output-token cap of {caps.max_output_tokens} would be exceeded"
+        ),
+        "cap_usd": (
+            f"USD cap of ${caps.max_usd:.4f} would be exceeded "
+            f"(settled ${usage.cost_usd:.4f}, reserved "
+            f"${usage.reserved_cost_usd:.4f}, projected "
+            f"${reservation.cost_usd:.4f})"
+        ),
+    }
+    return BrokerCapExceeded(messages.get(reason, reason), code=reason)
+
+
 class Ledger(Protocol):
-    """Where per-run usage is kept. The default is process memory."""
+    """Durable, atomic per-run usage.
+
+    ``reserve`` must be an atomic check-and-increment: two concurrent callers
+    for one run may not both pass when their combined reservation would exceed
+    a cap. ``settle`` reconciles the reservation with the provider's actual
+    usage. The shipped :class:`InMemoryLedger` and the Neo4j ledger both honour
+    this; the store, not a process, is the source of truth.
+    """
 
     def get(self, run_id: str) -> Usage: ...
 
     def save(self, run_id: str, usage: Usage) -> None: ...
 
+    def reserve(
+        self,
+        run_id: str,
+        *,
+        caps: BrokerCaps,
+        reservation: Reservation,
+        now: float,
+    ) -> Usage: ...
+
+    def settle(
+        self,
+        run_id: str,
+        *,
+        caps: BrokerCaps,
+        reservation: Reservation,
+        actual: Reservation,
+        now: float,
+        embeddings: int = 0,
+    ) -> Usage: ...
+
+    def release(
+        self, run_id: str, *, reservation: Reservation
+    ) -> Usage: ...
+
+
+def _copy_usage(usage: Usage) -> Usage:
+    return Usage(
+        requests=usage.requests,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        embeddings=usage.embeddings,
+        cost_usd=usage.cost_usd,
+        models=list(usage.models),
+        over_cap=usage.over_cap,
+        started_at=usage.started_at,
+        last_call_at=usage.last_call_at,
+        reserved_requests=usage.reserved_requests,
+        reserved_input_tokens=usage.reserved_input_tokens,
+        reserved_output_tokens=usage.reserved_output_tokens,
+        reserved_cost_usd=usage.reserved_cost_usd,
+    )
+
 
 class InMemoryLedger:
+    """Process-local ledger. ``reserve`` is serialised by a lock.
+
+    Used by tests, local runs and the single-process ``sandbox-check``. The API
+    uses the Neo4j ledger so caps hold across Cloud Run instances and restarts.
+    """
+
     def __init__(self) -> None:
         self._runs: dict[str, Usage] = {}
+        self._lock = threading.RLock()
 
     def get(self, run_id: str) -> Usage:
-        return self._runs.setdefault(run_id, Usage())
+        with self._lock:
+            return _copy_usage(self._runs.get(run_id, Usage()))
 
     def save(self, run_id: str, usage: Usage) -> None:
-        self._runs[run_id] = usage
+        with self._lock:
+            self._runs[run_id] = _copy_usage(usage)
+
+    def reserve(
+        self,
+        run_id: str,
+        *,
+        caps: BrokerCaps,
+        reservation: Reservation,
+        now: float,
+    ) -> Usage:
+        with self._lock:
+            usage = self._runs.setdefault(run_id, Usage())
+            reason = cap_violation(usage, caps, reservation)
+            if reason:
+                raise cap_error(reason, caps, usage, reservation)
+            usage.reserved_requests += reservation.requests
+            usage.reserved_input_tokens += max(0, reservation.input_tokens)
+            usage.reserved_output_tokens += max(0, reservation.output_tokens)
+            usage.reserved_cost_usd = round(
+                usage.reserved_cost_usd + max(0.0, reservation.cost_usd), 8
+            )
+            if not usage.started_at:
+                usage.started_at = now
+            usage.last_call_at = now
+            return _copy_usage(usage)
+
+    def settle(
+        self,
+        run_id: str,
+        *,
+        caps: BrokerCaps,
+        reservation: Reservation,
+        actual: Reservation,
+        now: float,
+        embeddings: int = 0,
+    ) -> Usage:
+        with self._lock:
+            usage = self._runs.setdefault(run_id, Usage())
+            usage.reserved_requests = max(
+                0, usage.reserved_requests - reservation.requests
+            )
+            usage.reserved_input_tokens = max(
+                0, usage.reserved_input_tokens - max(0, reservation.input_tokens)
+            )
+            usage.reserved_output_tokens = max(
+                0, usage.reserved_output_tokens - max(0, reservation.output_tokens)
+            )
+            usage.reserved_cost_usd = round(
+                max(0.0, usage.reserved_cost_usd - max(0.0, reservation.cost_usd)), 8
+            )
+            usage.add(
+                model=actual.model,
+                input_tokens=actual.input_tokens,
+                output_tokens=actual.output_tokens,
+                cost_usd=actual.cost_usd,
+                now=now,
+                embeddings=embeddings,
+            )
+            if (
+                usage.requests > caps.max_requests
+                or usage.input_tokens > caps.max_input_tokens
+                or usage.output_tokens > caps.max_output_tokens
+                or usage.cost_usd > caps.max_usd + _CAP_EPSILON
+            ):
+                usage.over_cap = True
+            return _copy_usage(usage)
+
+    def release(self, run_id: str, *, reservation: Reservation) -> Usage:
+        with self._lock:
+            usage = self._runs.setdefault(run_id, Usage())
+            usage.reserved_requests = max(
+                0, usage.reserved_requests - reservation.requests
+            )
+            usage.reserved_input_tokens = max(
+                0, usage.reserved_input_tokens - max(0, reservation.input_tokens)
+            )
+            usage.reserved_output_tokens = max(
+                0, usage.reserved_output_tokens - max(0, reservation.output_tokens)
+            )
+            usage.reserved_cost_usd = round(
+                max(0.0, usage.reserved_cost_usd - max(0.0, reservation.cost_usd)), 8
+            )
+            return _copy_usage(usage)
 
 
 def estimate_tokens(text: str) -> int:
@@ -675,6 +941,7 @@ class BrokerService:
         self,
         *,
         secret: str,
+        previous_secrets: Sequence[str] | None = None,
         provider: Provider | None = None,
         providers: Mapping[str, Provider] | None = None,
         ledger: Ledger | None = None,
@@ -686,6 +953,11 @@ class BrokerService:
         environ: Mapping[str, str] | None = None,
     ) -> None:
         self.secret = secret
+        # Accept the current key and the previous rotated key. A rotation adds
+        # a version; a token minted a moment earlier must still verify.
+        self.signing_keys = _normalise_secrets(
+            [secret, *(previous_secrets or [])]
+        )
         self.provider = provider
         self.providers = dict(providers or {})
         self.ledger = ledger or InMemoryLedger()
@@ -706,7 +978,7 @@ class BrokerService:
     def verify(
         self, run_token: str, *, caller: str | None = None
     ) -> BrokerRequestContext:
-        claims = verify_run_token(run_token, self.secret, now=int(self.clock()))
+        claims = verify_run_token(run_token, self.signing_keys, now=int(self.clock()))
         if not self._caller_allowed(caller):
             raise BrokerAuthError(
                 "caller is not the experiment service account",
@@ -753,83 +1025,70 @@ class BrokerService:
                 code="model_not_priced",
             )
 
-    def _precheck(
+    def _cost(self, model: str, input_tokens: int, output_tokens: int) -> float:
+        prices = self.prices.get(model, {})
+        cost = (
+            max(0, input_tokens) * prices.get("input", 0.0)
+            + max(0, output_tokens) * prices.get("output", 0.0)
+        ) / 1_000_000.0
+        return round(cost, 8)
+
+    def _reserve(
         self,
         ctx: BrokerRequestContext,
         *,
+        model: str,
         estimated_input_tokens: int,
         projected_output_tokens: int,
-        model: str,
-    ) -> None:
-        if ctx.usage.over_cap:
-            raise BrokerCapExceeded(
-                "this run already exceeded a cap; further calls are refused",
-                code="cap_already_exceeded",
-            )
-        if ctx.usage.requests + 1 > ctx.caps.max_requests:
-            raise BrokerCapExceeded(
-                f"request cap of {ctx.caps.max_requests} reached",
-                code="cap_requests",
-            )
-        if ctx.usage.input_tokens + estimated_input_tokens > ctx.caps.max_input_tokens:
-            raise BrokerCapExceeded(
-                f"input-token cap of {ctx.caps.max_input_tokens} would be exceeded",
-                code="cap_input_tokens",
-            )
-        if (
-            ctx.usage.output_tokens + projected_output_tokens
-            > ctx.caps.max_output_tokens
-        ):
-            raise BrokerCapExceeded(
-                f"output-token cap of {ctx.caps.max_output_tokens} would be exceeded",
-                code="cap_output_tokens",
-            )
-        projected_cost = estimate_cost(
-            model,
-            estimated_input_tokens,
-            projected_output_tokens,
-            environ={"EXPERIMENT_MODEL_PRICES": json.dumps(self.prices)},
-        )
-        if ctx.usage.cost_usd + projected_cost > ctx.caps.max_usd:
-            raise BrokerCapExceeded(
-                f"USD cap of ${ctx.caps.max_usd:.4f} would be exceeded "
-                f"(spent ${ctx.usage.cost_usd:.4f}, projected "
-                f"${projected_cost:.4f})",
-                code="cap_usd",
-            )
+    ) -> Reservation:
+        """Hold the projected spend atomically, or refuse the call.
 
-    def _record(
+        The ledger performs the check-and-increment in one transaction, so two
+        broker instances cannot both pass when their combined reservation would
+        exceed a cap.
+        """
+        reservation = Reservation(
+            model=model,
+            input_tokens=max(0, estimated_input_tokens),
+            output_tokens=max(0, projected_output_tokens),
+            cost_usd=self._cost(
+                model, estimated_input_tokens, projected_output_tokens
+            ),
+            requests=1,
+        )
+        ctx.usage = self.ledger.reserve(
+            ctx.claims.run_id,
+            caps=ctx.caps,
+            reservation=reservation,
+            now=self.clock(),
+        )
+        return reservation
+
+    def _settle(
         self,
         ctx: BrokerRequestContext,
         *,
         model: str,
         input_tokens: int,
         output_tokens: int,
+        reservation: Reservation,
         embeddings: int = 0,
     ) -> float:
-        prices = self.prices.get(model, {})
-        cost = (
-            max(0, input_tokens) * prices.get("input", 0.0)
-            + max(0, output_tokens) * prices.get("output", 0.0)
-        ) / 1_000_000.0
-        ctx.usage.add(
-            model=model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost,
+        cost = self._cost(model, input_tokens, output_tokens)
+        ctx.usage = self.ledger.settle(
+            ctx.claims.run_id,
+            caps=ctx.caps,
+            reservation=reservation,
+            actual=Reservation(
+                model=model,
+                input_tokens=max(0, input_tokens),
+                output_tokens=max(0, output_tokens),
+                cost_usd=cost,
+                requests=1,
+            ),
             now=self.clock(),
             embeddings=embeddings,
         )
-        # Mark a run over-cap if the *actual* usage crossed a limit even though
-        # the pre-call estimate did not; later calls are then refused.
-        if (
-            ctx.usage.requests > ctx.caps.max_requests
-            or ctx.usage.input_tokens > ctx.caps.max_input_tokens
-            or ctx.usage.output_tokens > ctx.caps.max_output_tokens
-            or ctx.usage.cost_usd > ctx.caps.max_usd
-        ):
-            ctx.usage.over_cap = True
-        self.ledger.save(ctx.claims.run_id, ctx.usage)
         logger.info(
             "broker call run=%s model=%s in=%d out=%d cost_usd=%.6f "
             "requests=%d total_usd=%.6f",
@@ -842,6 +1101,20 @@ class BrokerService:
             ctx.usage.cost_usd,
         )
         return cost
+
+    def _release(
+        self, ctx: BrokerRequestContext, reservation: Reservation
+    ) -> None:
+        """Give the reservation back when the provider call never billed."""
+        try:
+            ctx.usage = self.ledger.release(
+                ctx.claims.run_id, reservation=reservation
+            )
+        except Exception:  # noqa: BLE001 - best effort; caps still hold
+            logger.warning(
+                "broker could not release a reservation for run=%s",
+                ctx.claims.run_id,
+            )
 
     # -- operations -------------------------------------------------------
     def chat(
@@ -859,11 +1132,11 @@ class BrokerService:
         self._check_model(ctx, model)
         estimated_input = estimate_tokens(_messages_text(messages))
         projected_output = max(1, int(max_tokens or _DEFAULT_PROJECTED_OUTPUT_TOKENS))
-        self._precheck(
+        reservation = self._reserve(
             ctx,
+            model=model,
             estimated_input_tokens=estimated_input,
             projected_output_tokens=projected_output,
-            model=model,
         )
         provider = self.provider or provider_for_model(model, providers=self.providers)
         try:
@@ -875,16 +1148,19 @@ class BrokerService:
                 timeout=self.request_timeout,
             )
         except BrokerError:
+            self._release(ctx, reservation)
             raise
         except Exception as exc:  # noqa: BLE001 - normalised for the caller
+            self._release(ctx, reservation)
             raise BrokerProviderError(
                 f"provider call failed: {type(exc).__name__}", code="provider_error"
             ) from exc
-        cost = self._record(
+        cost = self._settle(
             ctx,
             model=model,
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
+            reservation=reservation,
         )
         return {
             "content": result.content,
@@ -910,11 +1186,11 @@ class BrokerService:
         self._check_model(ctx, model)
         texts = [input] if isinstance(input, str) else list(input)
         estimated_input = sum(estimate_tokens(text) for text in texts) or 1
-        self._precheck(
+        reservation = self._reserve(
             ctx,
+            model=model,
             estimated_input_tokens=estimated_input,
             projected_output_tokens=0,
-            model=model,
         )
         provider = self.provider or provider_for_model(model, providers=self.providers)
         try:
@@ -922,16 +1198,19 @@ class BrokerService:
                 model=model, texts=texts, timeout=self.request_timeout
             )
         except BrokerError:
+            self._release(ctx, reservation)
             raise
         except Exception as exc:  # noqa: BLE001 - normalised for the caller
+            self._release(ctx, reservation)
             raise BrokerProviderError(
                 f"provider call failed: {type(exc).__name__}", code="provider_error"
             ) from exc
-        cost = self._record(
+        cost = self._settle(
             ctx,
             model=model,
             input_tokens=result.input_tokens,
             output_tokens=0,
+            reservation=reservation,
             embeddings=len(result.embeddings),
         )
         return {
