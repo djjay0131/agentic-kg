@@ -7,6 +7,36 @@ Last updated: 2026-11-28
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Broker hardening — durable ledger + a concrete Tier 1 path (2026-12-06, T72)
+
+`feat/experiment-broker-hardening` closes the two gaps that kept the merged
+ADR-0014 tiers from being safe to enable. Every tier stays off by default.
+
+- **Durable ledger.** The broker's per-run ledger moved from process memory to
+  `:Canon__ExperimentLedger` in the Neo4j application namespace, beside
+  `:Canon__AgentRun`. `reserve()` is one Cypher check-and-increment over settled
+  + reserved spend; `settle()` reconciles actual usage; a failed provider call
+  releases the reservation. Two Cloud Run instances racing one run cannot both
+  pass a cap, and a restart does not forget spend.
+- **Concrete network path (ADR-0014 amendment, option b).** The broker is now a
+  dedicated internal-only Cloud Run service (`agentic_kg_api.broker_app`, same
+  image). Its identity has only the signing secret, provider keys and the Neo4j
+  credential for the ledger. The experiment SA is the only `run.invoker`; the
+  experiment VPC resolves `*.run.app` to the Private Google Access VIP it is
+  already allowed to reach. The user-facing API no longer mounts the broker
+  router. `experiment_broker_cidr` stays empty; the old PSC rule is optional.
+- **Rotation accepts current + previous.** The broker verifies with the current
+  key and the `previous` Secret Manager alias, so a rotation does not kill a
+  token minted seconds earlier; versions older than the previous are disabled.
+  The public seed is refused as a signing key and no token is logged or stored
+  in an `EvaluationResult`.
+- **One switch per tier.** `experiment_tier1_enabled` / `experiment_tier2_enabled`
+  (both false) create and wire the broker and datasets. The owner procedure is
+  `docs/operations/enable-real-experiments-runbook.md`: apply, rotate, run
+  `sandbox-check` and read the Tier 1/2 probe verdicts, then use the tier.
+- **Prices are data.** `config/experiment_model_prices.json` is the reviewed
+  table; a model with no entry is rejected (fail closed).
+
 ## Real experiment tiers — brokered models + curated datasets (2026-12-06, T71)
 
 `feat/real-experiment-tiers` (ADR-0014) lets the evaluation step run **real**
