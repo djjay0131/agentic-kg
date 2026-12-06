@@ -11,6 +11,7 @@ import logging
 from typing import Any, Optional
 
 from agentic_kg.agents.errors import GateMismatchError, WorkflowConflictError
+from agentic_kg.agents.experiment_tiers import experiment_options
 from agentic_kg.agents.gate_agreement import build_recommendation
 from agentic_kg.agents.provenance import AgentOutputStore
 from agentic_kg.agents.schemas import (
@@ -145,6 +146,12 @@ class WorkflowStateResponse(BaseModel):
     pending_gate: Optional[str] = None
     #: The agent's own pre-decision recommendation for ``pending_gate``.
     gate_recommendation: Optional[dict] = None
+    #: The experiment tier/budget the human approved (ADR-0014), when present.
+    experiment_config: Optional[dict] = None
+    #: The tier menu the approve_proposal gate renders: availability, models,
+    #: datasets and caps. Availability degrades a tier to Tier 0 when its
+    #: infrastructure is not applied.
+    experiment_options: Optional[dict] = None
     execution_mode: str = ""
     dispatch_result: str = ""
     job_execution: str = ""
@@ -177,6 +184,19 @@ def _gate_recommendation(
         return None
     recommendation = build_recommendation(gate, state)
     return recommendation.model_dump(mode="json") if recommendation else None
+
+
+def _experiment_fields(state: dict[str, Any]) -> dict[str, Any]:
+    """Tier config + menu for the gate (ADR-0014); never fails a response."""
+    try:
+        options = experiment_options()
+    except Exception as exc:  # noqa: BLE001 - the workflow read must not 500
+        logger.warning("could not build experiment options: %s", exc)
+        options = None
+    return {
+        "experiment_config": state.get("experiment_config"),
+        "experiment_options": options,
+    }
 
 
 def _conflict_response(exc: WorkflowConflictError) -> HTTPException:
@@ -223,6 +243,7 @@ def _state_response(runner: Any, state: dict[str, Any]) -> WorkflowStateResponse
         worker_started_at=str(meta.get("worker_started_at") or ""),
         heartbeat_at=str(meta.get("heartbeat_at") or ""),
         lease_until=str(meta.get("lease_until") or ""),
+        **_experiment_fields(state),
     )
 
 
@@ -379,6 +400,7 @@ async def get_workflow(run_id: str) -> WorkflowStateResponse:
         worker_started_at=str(meta.get("worker_started_at") or ""),
         heartbeat_at=str(meta.get("heartbeat_at") or ""),
         lease_until=str(meta.get("lease_until") or ""),
+        **_experiment_fields(state),
     )
     logger.info(
         "workflow detail %s: one checkpoint load in %.0f ms",
@@ -451,6 +473,7 @@ async def submit_checkpoint(
             worker_started_at=str(meta.get("worker_started_at") or ""),
             heartbeat_at=str(meta.get("heartbeat_at") or ""),
             lease_until=str(meta.get("lease_until") or ""),
+            **_experiment_fields(state),
         )
     except GateMismatchError as exc:
         raise _conflict_response(exc)

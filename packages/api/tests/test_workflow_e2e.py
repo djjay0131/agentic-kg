@@ -28,7 +28,8 @@ from agentic_kg.agents.checkpoint_store import (
     DurableCheckpointSaver,
     InMemoryCheckpointStore,
 )
-from agentic_kg.agents.config import AgentConfig
+from agentic_kg.agents.config import AgentConfig, SandboxConfig
+from agentic_kg.agents.experiment_broker import BrokerService, FakeProvider
 from agentic_kg.agents.dispatch import DispatchOutcome
 from agentic_kg.agents.gate_agreement import build_recommendation
 from agentic_kg.agents.graph_port import (
@@ -203,11 +204,60 @@ class _FakeGraphPort:
         )
 
 
+_BROKER_SECRET = "api-e2e-broker-secret"
+_CHAT_MODEL = "gpt-6.2-sol"
+_EMBED_MODEL = "text-embedding-3-small"
+_CALLER = "agentic-kg-experiment-staging@example.test"
+
+
+def _broker_service() -> BrokerService:
+    return BrokerService(
+        secret=_BROKER_SECRET,
+        provider=FakeProvider(reply="ok", input_tokens=12, output_tokens=3),
+        caller_allowlist={_CALLER},
+    )
+
+
+_BROKER = _broker_service()
+
+
+class _DirectBrokerClient:
+    def __init__(self, service: BrokerService) -> None:
+        self.service = service
+
+    def usage(self, run_token: str) -> dict:
+        return self.service.usage(run_token, caller=_CALLER)
+
+
+def _e2e_agent_config() -> AgentConfig:
+    sandbox = SandboxConfig()
+    sandbox.default_tier = 1
+    sandbox.broker_url = "http://broker.test"
+    sandbox.broker_token_secret = _BROKER_SECRET
+    sandbox.allowed_models = [_CHAT_MODEL, _EMBED_MODEL]
+    return AgentConfig(graph_source=SOURCE_LEGACY, sandbox=sandbox)
+
+
 class _FakeSandbox:
-    def execute(self, code: str, **_: Any) -> SandboxResult:
+    def execute(self, code: str, *, experiment: dict | None = None, **_: Any):
+        token = str((experiment or {}).get("run_token") or "")
+        if token:
+            _BROKER.chat(
+                token,
+                model=_CHAT_MODEL,
+                messages=[{"role": "user", "content": "api e2e"}],
+                max_tokens=16,
+                caller=_CALLER,
+            )
         return SandboxResult(
             success=True,
-            stdout='{"metrics": {"accuracy": 0.9}}',
+            stdout=json.dumps(
+                {
+                    "metrics": {"accuracy": 0.9},
+                    "verdict": "promising",
+                    "artifacts": {"models_used": [_CHAT_MODEL] if token else []},
+                }
+            ),
             stderr="",
             exit_code=0,
             backend="fake",
@@ -295,16 +345,18 @@ def _build_llm(handler: _FakeOpenAI):
     return client, http_client
 
 
-def _build_runner(llm, store, *, outputs, dispatcher=None, sandbox=None):
+def _build_runner(llm, store, *, outputs, dispatcher=None, sandbox=None, service=None):
+    service = service or _BROKER
     return WorkflowRunner(
         llm_client=llm,
         repository=_FakeRepo(),
         checkpointer=DurableCheckpointSaver(store),
-        config=AgentConfig(graph_source=SOURCE_LEGACY),
+        config=_e2e_agent_config(),
         graph_port=_FakeGraphPort(),
-        sandbox=sandbox or _FakeSandbox(),
+        sandbox=sandbox if sandbox is not None else _FakeSandbox(),
         output_store=outputs,
         dispatcher=dispatcher,
+        broker_client=_DirectBrokerClient(service),
     )
 
 
@@ -362,10 +414,11 @@ _ADVERSARIAL_PAYLOADS = {
 class _FlakySandbox:
     """Fails the first execution with infrastructure, then succeeds."""
 
-    def __init__(self) -> None:
+    def __init__(self, service: BrokerService | None = None) -> None:
         self.calls = 0
+        self.service = service or _BROKER
 
-    def execute(self, code: str, **_: Any) -> SandboxResult:
+    def execute(self, code: str, *, experiment: dict | None = None, **_: Any):
         self.calls += 1
         if self.calls == 1:
             return SandboxResult(
@@ -379,9 +432,24 @@ class _FlakySandbox:
                 failure_category="job_timeout",
                 backend="cloudrun_job",
             )
+        token = str((experiment or {}).get("run_token") or "")
+        if token:
+            self.service.chat(
+                token,
+                model=_CHAT_MODEL,
+                messages=[{"role": "user", "content": "api retry"}],
+                max_tokens=16,
+                caller=_CALLER,
+            )
         return SandboxResult(
             success=True,
-            stdout='{"metrics": {"accuracy": 0.9}}',
+            stdout=json.dumps(
+                {
+                    "metrics": {"accuracy": 0.9},
+                    "verdict": "promising",
+                    "artifacts": {"models_used": [_CHAT_MODEL] if token else []},
+                }
+            ),
             stderr="",
             exit_code=0,
             backend="fake",
@@ -476,9 +544,14 @@ def test_workflows_page_walk_uses_the_ui_payloads(harness):
 
     # The Workflows page sends ``domain_filter`` (not ``topic_filter``).
     run_id = _start(client, domain_filter="ml", max_problems=20)
-    assert (client.get(f"/api/agents/workflows/{run_id}").json())["current_step"] == (
-        "select_problem"
-    )
+    detail = client.get(f"/api/agents/workflows/{run_id}").json()
+    assert detail["current_step"] == "select_problem"
+    # The gate renders the tier menu and its availability (ADR-0014), even
+    # before any experiment runs. Tier 0 is always available.
+    options = detail["experiment_options"]
+    assert [tier["tier"] for tier in options["tiers"]] == [0, 1, 2]
+    assert options["tiers"][0]["available"] is True
+    assert "models" in options and "datasets" in options
 
     # The filter is no longer silently dropped.
     import asyncio
