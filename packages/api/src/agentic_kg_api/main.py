@@ -26,7 +26,6 @@ from agentic_kg_api.routers import (
     auth,
     canonical,
     concepts,
-    experiment_broker,
     extract,
     graph,
     ingest,
@@ -175,9 +174,8 @@ app.include_router(search.router)
 app.include_router(extract.router)
 app.include_router(graph.router)
 app.include_router(agents.router)
-# Internal only: the experiment Job calls this through a narrow egress path
-# (ADR-0014). Service-identity + run-token auth, never exposed to the UI.
-app.include_router(experiment_broker.router)
+# The experiment broker is its own service (agentic_kg_api.broker_app,
+# ADR-0014 amendment); it is deliberately not mounted on the user-facing API.
 app.include_router(reviews.router)
 app.include_router(review.router)
 app.include_router(research.router)

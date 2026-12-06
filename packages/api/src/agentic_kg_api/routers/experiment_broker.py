@@ -21,6 +21,10 @@ from agentic_kg.agents.experiment_broker import (
     BrokerProviderError,
     BrokerService,
     BrokerUnavailable,
+    InMemoryLedger,
+)
+from agentic_kg.agents.experiment_tiers import (
+    TOKEN_SECRET_PLACEHOLDER,
 )
 from agentic_kg.agents.experiment_tiers import (
     server_caps as configured_server_caps,
@@ -48,10 +52,77 @@ def _csv(value: str) -> set[str]:
     return {item.strip() for item in value.split(",") if item.strip()}
 
 
+def _build_ledger():
+    """The durable per-run ledger, or ``None`` when it cannot be built.
+
+    The durable ledger is the default: the API is a multi-instance service, so
+    an in-memory ledger would let each instance spend the full cap. The
+    ``memory`` backend exists only for local runs and tests; a production
+    deployment that cannot build the Neo4j ledger has no broker (fail closed)
+    until the reviewer sets ``EXPERIMENT_BROKER_LEDGER_BACKEND=memory`` on a
+    test service.
+    """
+    backend = os.getenv("EXPERIMENT_BROKER_LEDGER_BACKEND", "neo4j").strip().lower()
+    if backend == "memory":
+        return InMemoryLedger()
+    try:
+        from agentic_kg.agents.experiment_ledger import Neo4jLedger
+
+        from agentic_kg_api.dependencies import get_repo
+
+        namespace = os.getenv("KGCS_CANONICAL_NAMESPACE", "canon")
+        return Neo4jLedger(get_repo(), namespace=namespace)
+    except Exception as exc:  # noqa: BLE001 - a missing ledger disables the broker
+        logger.error(
+            "experiment broker ledger unavailable (%s); refusing to meter "
+            "without a durable store",
+            type(exc).__name__,
+        )
+        return None
+
+
+def _load_previous_secrets() -> list[str]:
+    """The previous rotated signing key, so a rotation does not kill live runs.
+
+    The current key is the env-injected ``EXPERIMENT_BROKER_TOKEN_SECRET``. The
+    rotation Job maintains the Secret Manager alias ``previous``; the broker
+    reads it through the alias. It is optional: before the first rotation
+    there is no previous key and every token is signed with the current one.
+    """
+    raw = os.getenv("EXPERIMENT_BROKER_TOKEN_SECRET_PREVIOUS", "").strip()
+    if raw:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    secret_id = os.getenv(
+        "EXPERIMENT_BROKER_TOKEN_SECRET_ID", "EXPERIMENT_BROKER_TOKEN_SECRET"
+    ).strip()
+    project = (
+        os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT") or ""
+    ).strip()
+    if not project or not secret_id:
+        return []
+    try:
+        from agentic_kg.rotate_password import SecretStore
+
+        value = SecretStore(project).access_version(secret_id, "previous")
+    except Exception as exc:  # noqa: BLE001 - no alias yet is normal
+        logger.info(
+            "broker previous signing key not loaded (%s); only the current key "
+            "is accepted",
+            type(exc).__name__,
+        )
+        return []
+    if not value or value == TOKEN_SECRET_PLACEHOLDER:
+        return []
+    return [value]
+
+
 def build_broker_service() -> BrokerService | None:
     """Build the broker from the platform env, or ``None`` when unconfigured."""
     secret = os.getenv("EXPERIMENT_BROKER_TOKEN_SECRET", "").strip()
-    if not secret or secret == "unset-seed-not-a-signing-key":
+    if not secret or secret == TOKEN_SECRET_PLACEHOLDER:
+        return None
+    ledger = _build_ledger()
+    if ledger is None:
         return None
     callers = _csv(os.getenv("EXPERIMENT_BROKER_ALLOWED_CALLERS", ""))
     if not callers:
@@ -63,6 +134,8 @@ def build_broker_service() -> BrokerService | None:
         callers = {"__broker_callers_not_configured__"}
     return BrokerService(
         secret=secret,
+        previous_secrets=_load_previous_secrets(),
+        ledger=ledger,
         server_caps=configured_server_caps(),
         caller_allowlist=callers,
     )

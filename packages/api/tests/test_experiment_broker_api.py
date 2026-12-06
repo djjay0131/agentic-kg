@@ -9,7 +9,7 @@ from agentic_kg.agents.experiment_broker import (
     InMemoryLedger,
     mint_run_token,
 )
-from agentic_kg_api.main import app
+from agentic_kg_api.broker_app import app
 from agentic_kg_api.routers import experiment_broker
 from fastapi.testclient import TestClient
 
@@ -59,8 +59,8 @@ def broker():
 
 @pytest.fixture
 def client():
-    # No context manager: the app lifespan would try to reach Neo4j. These
-    # tests only exercise the broker router and its overrides.
+    # No context manager: the broker lifespan only resets the singleton; the
+    # tests override the service, so no Neo4j or provider is reached.
     yield TestClient(app)
 
 
