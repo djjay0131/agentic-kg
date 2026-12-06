@@ -112,12 +112,21 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 def _repo_root() -> Optional[Path]:
-    """Best-effort repository root for the checked-in manifest, if present."""
+    """Best-effort repository root for the checked-in manifest, if present.
+
+    Walks up from this module first (editable install / the image's ``/app``
+    copy), then from the process working directory. The second check matters in
+    CI, where the package is installed into site-packages while the manifest
+    lives in the checked-out repository.
+    """
     here = Path(__file__).resolve()
     for parent in here.parents:
         candidate = parent / "config" / _DEFAULT_MANIFEST_NAME
         if candidate.is_file():
             return parent
+    cwd = Path.cwd()
+    if (cwd / "config" / _DEFAULT_MANIFEST_NAME).is_file():
+        return cwd
     return None
 
 

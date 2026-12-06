@@ -385,6 +385,8 @@ def _manifest_candidates() -> list[Path]:
         if candidate.is_file():
             candidates.append(candidate)
             break
+    # CI installs the package into site-packages but runs from the checkout.
+    candidates.append(Path.cwd() / "config" / "experiment_datasets.json")
     return candidates
 
 
@@ -417,6 +419,8 @@ def _dataset_dirs() -> list[Path]:
         if candidate.is_dir():
             dirs.append(candidate)
             break
+    # CI installs the package into site-packages but runs from the checkout.
+    dirs.append(Path.cwd() / "config" / "datasets")
     return dirs
 
 
