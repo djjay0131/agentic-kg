@@ -284,10 +284,48 @@ gcloud run <span class="nb">jobs </span>update agentic-kg-experiment-staging <sp
 <p>Terraform remains the owner of env, IAM, VPC and scaling; manual runs must not
 pass <code class="language-plaintext highlighter-rouge">--set-env-vars</code>, <code class="language-plaintext highlighter-rouge">--set-secrets</code> or resource flags.</p>
 
+<h2 id="experiment-tiers-adr-0014">Experiment tiers (ADR-0014)</h2>
+
+<p>Tier 0 is the offline simulation above and remains the default. Tier 1 adds
+metered chat/embedding access through the internal broker; Tier 2 adds curated
+datasets. Both are opt-in per proposal: the human chooses the tier and a USD cap
+at the <code class="language-plaintext highlighter-rouge">approve_proposal</code> gate.</p>
+
+<p>Terraform in this repo is <strong>code only</strong>; nothing below is applied automatically.
+Until the owner applies it, a requested Tier 1/2 degrades to Tier 0 and the
+review gate says why. The <code class="language-plaintext highlighter-rouge">sandbox-check</code> Tier 1/2 probes are reported as
+<code class="language-plaintext highlighter-rouge">skipped</code>.</p>
+
+<p>Owner apply/grant list:</p>
+
+<ol>
+  <li>Generate a real version for Secret <code class="language-plaintext highlighter-rouge">EXPERIMENT_BROKER_TOKEN_SECRET</code> (the
+Terraform seed is the public placeholder, which the broker refuses). The API
+and the ingest/workflow Job read it; the experiment Job does not.</li>
+  <li>Grant the API and workflow identities <code class="language-plaintext highlighter-rouge">secretmanager.secretAccessor</code> on that
+secret (the project-level grant already covers the default compute SA).</li>
+  <li>Create the curated datasets bucket and grant the experiment SA
+<code class="language-plaintext highlighter-rouge">objectViewer</code> scoped to the datasets prefix (<code class="language-plaintext highlighter-rouge">experiment_datasets_bucket</code>,
+<code class="language-plaintext highlighter-rouge">experiment_datasets_prefix</code>).</li>
+  <li>Set <code class="language-plaintext highlighter-rouge">experiment_broker_url</code>, <code class="language-plaintext highlighter-rouge">experiment_broker_audience</code>,
+<code class="language-plaintext highlighter-rouge">experiment_broker_cidr</code> (the broker’s internal/PSC endpoint range),
+<code class="language-plaintext highlighter-rouge">experiment_allowed_models</code> and <code class="language-plaintext highlighter-rouge">experiment_broker_allowed_callers</code> (the
+experiment SA email). The CIDR is the only new egress the sandbox gets.</li>
+  <li>If Tier 2 needs more than the current 300 s, raise <code class="language-plaintext highlighter-rouge">experiment_job_timeout</code>
+(and <code class="language-plaintext highlighter-rouge">experiment_tier2_memory</code>, <code class="language-plaintext highlighter-rouge">experiment_tier2_timeout_seconds</code>).</li>
+  <li>Re-run <code class="language-plaintext highlighter-rouge">agentic-kg sandbox-check</code>: its Tier 1 probe must show a chat + an
+embedding call and a rejected over-cap call, and its Tier 2 probe must load a
+fixture.</li>
+</ol>
+
+<p>The broker’s usage ledger is in-memory and the broker is intended to run as a
+single instance; a durable multi-instance ledger is a named follow-up.</p>
+
 <h2 id="related">Related</h2>
 
 <ul>
   <li><a href="https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0009-cloud-run-job-execution-backend.md">ADR-0009 — Cloud Run Job execution backend</a></li>
+  <li><a href="https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0014-real-experiment-tiers.md">ADR-0014 — Real experiment tiers</a></li>
   <li><a href="deploy-runbook.html">Deploy paths</a></li>
   <li><a href="neo4j-hardening-runbook.html">Neo4j hardening</a></li>
 </ul>
