@@ -5,7 +5,7 @@ nav_exclude: true
 
 # ADR-0014: Real experiment tiers — brokered model access and curated datasets
 
-Status: Accepted (amended 2026-12-06)
+Status: Proposed
 Date: 2026-12-06
 
 ## Context
