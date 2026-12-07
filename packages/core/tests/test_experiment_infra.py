@@ -227,9 +227,23 @@ class TestBrokerNetworkAndIdentityPath:
         for name in ("experiment_tier1_enabled", "experiment_tier2_enabled"):
             block = variables.split(f'variable "{name}"', 1)[1].split("\n}", 1)[0]
             assert "default     = false" in block
+
+    def test_staging_enables_both_tiers_and_prod_does_not(self):
+        # Staging is the environment the owner enables (ADR-0014 amendment,
+        # docs/operations/enable-real-experiments-runbook.md). The flags stay
+        # default-false, so prod keeps the disabled-by-default behaviour.
         staging = _STAGING_TFVARS.read_text(encoding="utf-8")
-        assert "experiment_tier1_enabled = false" in staging
-        assert "experiment_tier2_enabled = false" in staging
+        assert "experiment_tier1_enabled   = true" in staging
+        assert "experiment_tier2_enabled   = true" in staging
+        assert (
+            'experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"'
+            in staging
+        )
+        prod = (_REPO_ROOT / "infra" / "envs" / "prod.tfvars").read_text(
+            encoding="utf-8"
+        )
+        assert "experiment_tier1_enabled" not in prod
+        assert "experiment_tier2_enabled" not in prod
 
     def test_broker_url_is_wired_from_the_service_not_a_hand_set_cidr(self, main_tf):
         assert "local.experiment_broker_url" in main_tf
