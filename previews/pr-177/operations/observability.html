@@ -1,0 +1,117 @@
+<h1 id="api-latency--health-dashboard">API latency &amp; health dashboard</h1>
+
+<p>Staging used to feel slow on the first visit after idle because both Cloud Run
+services were scaled to zero: the browser started the UI container, then the API
+container, and the API lifespan connected to Neo4j and reconciled stale runs
+before it served anything (observed as 15-25 s of “Loading…”). The fix has
+three parts, all in this repository:</p>
+
+<ol>
+  <li><strong>Keep staging warm.</strong> <code class="language-plaintext highlighter-rouge">infra/envs/staging.tfvars</code> sets
+<code class="language-plaintext highlighter-rouge">api_min_instances = 1</code> and <code class="language-plaintext highlighter-rouge">ui_min_instances = 1</code>. <code class="language-plaintext highlighter-rouge">cpu_idle = true</code> keeps
+the idle instance on the cheaper throttled rate, and <code class="language-plaintext highlighter-rouge">startup_cpu_boost</code> is
+on so a cold revision still starts quickly when the platform does add one.</li>
+  <li><strong>Make cold start cheap anyway.</strong> The API lifespan now schedules the workflow
+runner build and <code class="language-plaintext highlighter-rouge">reconcile_stale_runs</code> in the background; <code class="language-plaintext highlighter-rouge">/health</code> is a
+lightweight liveness probe that never touches Neo4j, and <code class="language-plaintext highlighter-rouge">/ready</code> is the
+separate deep check. Heavy imports (the LLM SDK path, the extraction
+pipeline, the review queue / matching agents) are deferred until a request
+needs them.</li>
+  <li><strong>Measure it.</strong> <code class="language-plaintext highlighter-rouge">deploy-master</code> runs <code class="language-plaintext highlighter-rouge">agentic-kg latency-check</code> inside the
+staging ingest Job after every deploy. It reports cold-start TTFB and the
+median/p95 of ~20 warm requests to the main read endpoints, prints a table to
+the job summary, and fails the deploy only when warm p95 exceeds the
+threshold.</li>
+</ol>
+
+<h2 id="the-dashboard">The dashboard</h2>
+
+<p>Terraform owns the dashboard (<code class="language-plaintext highlighter-rouge">google_monitoring_dashboard.api_latency</code>) and the
+log-based distribution metric (<code class="language-plaintext highlighter-rouge">google_logging_metric.api_request_latency</code>).
+After an apply, get the console link with:</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="nb">cd </span>infra
+terraform init <span class="nt">-backend-config</span><span class="o">=</span><span class="s2">"prefix=agentic-kg/staging"</span>
+terraform output <span class="nt">-raw</span> latency_dashboard_url
+</code></pre></div></div>
+
+<p>The dashboard shows:</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Panel</th>
+      <th>Source</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Request latency <strong>p50</strong> by route</td>
+      <td>log-based metric <code class="language-plaintext highlighter-rouge">agentic_kg_api_request_latency_&lt;env&gt;</code>, <code class="language-plaintext highlighter-rouge">jsonPayload.duration_ms</code>, grouped by <code class="language-plaintext highlighter-rouge">jsonPayload.route</code></td>
+    </tr>
+    <tr>
+      <td>Request latency <strong>p95</strong> by route</td>
+      <td>same metric, <code class="language-plaintext highlighter-rouge">ALIGN_PERCENTILE_95</code></td>
+    </tr>
+    <tr>
+      <td>Instance count (warm instances)</td>
+      <td><code class="language-plaintext highlighter-rouge">run.googleapis.com/container/instance_count</code></td>
+    </tr>
+    <tr>
+      <td>Container startup latency p50</td>
+      <td><code class="language-plaintext highlighter-rouge">run.googleapis.com/container/startup_latencies</code></td>
+    </tr>
+    <tr>
+      <td>5xx rate</td>
+      <td><code class="language-plaintext highlighter-rouge">run.googleapis.com/request_count</code>, <code class="language-plaintext highlighter-rouge">response_code_class=5xx</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>All dashboards in the project:
+<a href="https://console.cloud.google.com/monitoring/dashboards?project=vt-gcp-00042">https://console.cloud.google.com/monitoring/dashboards?project=vt-gcp-00042</a>.</p>
+
+<h2 id="the-request-log-the-metric-reads">The request log the metric reads</h2>
+
+<p>The API request middleware writes one JSON line per request to stdout, so Cloud
+Logging stores it as <code class="language-plaintext highlighter-rouge">jsonPayload</code> regardless of the app’s <code class="language-plaintext highlighter-rouge">LOG_FORMAT</code>:</p>
+
+<div class="language-json highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="p">{</span><span class="nl">"event"</span><span class="p">:</span><span class="s2">"http_request"</span><span class="p">,</span><span class="nl">"route"</span><span class="p">:</span><span class="s2">"/api/problems"</span><span class="p">,</span><span class="nl">"method"</span><span class="p">:</span><span class="s2">"GET"</span><span class="p">,</span><span class="nl">"status"</span><span class="p">:</span><span class="mi">200</span><span class="p">,</span><span class="w">
+ </span><span class="nl">"duration_ms"</span><span class="p">:</span><span class="mf">42.3</span><span class="p">,</span><span class="nl">"cold_start"</span><span class="p">:</span><span class="kc">false</span><span class="p">,</span><span class="nl">"request_id"</span><span class="p">:</span><span class="s2">"a1b2c3"</span><span class="p">}</span><span class="w">
+</span></code></pre></div></div>
+
+<p><code class="language-plaintext highlighter-rouge">cold_start=true</code> marks the first <strong>non-probe</strong> request an instance serves, so a
+cold start is distinguishable from steady state. <code class="language-plaintext highlighter-rouge">/health</code> and <code class="language-plaintext highlighter-rouge">/ready</code> are
+probes and do not consume the flag.</p>
+
+<h2 id="the-latency-check">The latency check</h2>
+
+<p><code class="language-plaintext highlighter-rouge">agentic-kg latency-check</code> runs on the <code class="language-plaintext highlighter-rouge">job</code> image. It is normally started by
+<code class="language-plaintext highlighter-rouge">deploy-master</code> through the ingest Job (the API is private per ADR-0012, and the
+Job identity already has <code class="language-plaintext highlighter-rouge">roles/run.invoker</code>):</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code>gcloud run <span class="nb">jobs </span>execute agentic-kg-ingest-staging <span class="se">\</span>
+  <span class="nt">--args</span><span class="o">=</span>latency-check,--url<span class="o">=</span>https://agentic-kg-api-staging-....run.app,--threshold-ms<span class="o">=</span>2000,--requests<span class="o">=</span>20,--markdown <span class="se">\</span>
+  <span class="nt">--region</span><span class="o">=</span>us-central1 <span class="nt">--wait</span>
+</code></pre></div></div>
+
+<ul>
+  <li><strong>Cold-start TTFB</strong> is the first <code class="language-plaintext highlighter-rouge">/health</code> request. It is reported on the job
+summary and <strong>never gates</strong>.</li>
+  <li><strong>Warm p95</strong> per endpoint and overall gates the deploy. The default is
+<code class="language-plaintext highlighter-rouge">2000 ms</code>; override it with the repository variable
+<code class="language-plaintext highlighter-rouge">STAGING_LATENCY_P95_THRESHOLD_MS</code> (and <code class="language-plaintext highlighter-rouge">STAGING_LATENCY_REQUESTS</code> for the
+sample size). The generous threshold exists to catch a real regression such as
+the “15-25 s workflow list” without flaking on normal jitter.</li>
+  <li>The probe waits for <code class="language-plaintext highlighter-rouge">/ready</code> before measuring, so a still-initialising
+instance is not mistaken for a warm one.</li>
+</ul>
+
+<h2 id="why-the-ui-ttfb-is-measured-elsewhere">Why the UI TTFB is measured elsewhere</h2>
+
+<p>The UI is behind IAP (ADR-0012). A Cloud Run Job service account is not an IAP
+end user, so the Job probe cannot call the UI. Instead the <code class="language-plaintext highlighter-rouge">post-deploy-ui-tests</code>
+job, which mints an authorized IAP JWT for the <code class="language-plaintext highlighter-rouge">agentic-kg-e2e-&lt;env&gt;</code> account,
+measures the UI’s time-to-first-byte with <code class="language-plaintext highlighter-rouge">curl</code> and puts it on the job summary.
+Warm API read latency is always measured directly against the API by the Job
+probe.</p>
