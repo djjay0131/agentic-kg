@@ -1,0 +1,210 @@
+<h1 id="enable-real-experiments-on-staging">Enable real experiments on staging</h1>
+
+<p>This is the operator procedure for turning on the real experiment tiers
+(ADR-0014). The tiers are <strong>Tier 0</strong> (offline simulation, the unchanged
+default), <strong>Tier 1</strong> (brokered real chat/embedding models) and <strong>Tier 2</strong>
+(Tier 1 plus curated read-only datasets).</p>
+
+<p>The scaffolding PR ships both tiers <strong>disabled</strong>. Real experiments are enabled
+by a human in one reviewed <code class="language-plaintext highlighter-rouge">terraform apply</code>; the evaluation gates still let a
+human choose the tier and USD cap per proposal, so an enabled tier is available,
+not forced. The design and the network path are in
+<a href="https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0014-real-experiment-tiers.md">ADR-0014</a>.</p>
+
+<blockquote>
+  <p>Nothing in this runbook reads, prints or stores a secret value. The signing
+key is generated inside GCP by the rotation Job (ADR-0007); the provider keys
+are already in Secret Manager.</p>
+</blockquote>
+
+<h2 id="what-enabling-creates">What enabling creates</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Flag (in <code class="language-plaintext highlighter-rouge">infra/envs/staging.tfvars</code>)</th>
+      <th>Creates</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">experiment_tier1_enabled = true</code></td>
+      <td>the internal broker Cloud Run service, its identity, scoped secret/network grants, the experiment-SA <code class="language-plaintext highlighter-rouge">run.invoker</code> grant, the signing-secret container and rotation Job, and the private <code class="language-plaintext highlighter-rouge">*.&lt;region&gt;.run.app</code> DNS zone in the experiment VPC</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">experiment_tier2_enabled = true</code></td>
+      <td>the curated-datasets bucket wiring and the read-only dataset grant (requires Tier 1)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="order-do-not-reorder">Order (do not reorder)</h2>
+
+<ol>
+  <li>
+    <p><strong>Set the flag(s) and apply once.</strong></p>
+
+    <div class="language-hcl highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="nx">experiment_tier1_enabled</span> <span class="o">=</span> <span class="kc">true</span>
+<span class="c1"># optional, after the Tier 2 bucket exists:</span>
+<span class="c1"># experiment_tier2_enabled = true</span>
+<span class="c1"># experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"</span>
+<span class="c1"># experiment_job_timeout     = 1200   # Tier 2 needs &gt;= experiment_tier2_timeout_seconds</span>
+</code></pre></div>    </div>
+
+    <p>Run the reviewed Terraform apply. The plan must show <strong>add/change only,
+0 destroy</strong>; the broker, its identity, its grants and the DNS zone are new
+resources. Staging stays on Tier 0 until the checks below pass.</p>
+  </li>
+  <li>
+    <p><strong>Run the rotation workflow</strong> so a real signing key exists. The broker
+refuses the public placeholder seed, so Tier 1 is unavailable until this
+step.</p>
+
+    <div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code>gh workflow run rotate-experiment-broker-token.yml <span class="nt">-f</span> <span class="nv">reason</span><span class="o">=</span><span class="s2">"enable Tier 1"</span>
+</code></pre></div>    </div>
+
+    <p>This generates the key inside GCP, installs it, rolls the API, the ingest
+Job and the broker so they read the new version, sets the <code class="language-plaintext highlighter-rouge">previous</code> alias
+(so in-flight tokens survive a rotation for their short TTL) and disables
+versions older than the previous.</p>
+  </li>
+  <li>
+    <p><strong>Run <code class="language-plaintext highlighter-rouge">sandbox-check</code> and read both tier probe verdicts.</strong> It runs in the
+same ingest Job, service account and network a real workflow step uses:</p>
+
+    <div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code>gh workflow run deploy-master.yml      <span class="c"># the deploy runs sandbox-check</span>
+<span class="c"># or re-run the check in the ingest Job and read its one-line verdict:</span>
+<span class="c">#   "tier1": {"ok": true, "category": "ok", ...}</span>
+<span class="c">#   "tier2": {"ok": true, "category": "ok", ...}</span>
+</code></pre></div>    </div>
+
+    <ul>
+      <li>Tier 1 <code class="language-plaintext highlighter-rouge">ok</code> means the broker answered a chat call and an embedding call and
+<strong>rejected an over-cap call with 429</strong>.</li>
+      <li>Tier 2 <code class="language-plaintext highlighter-rouge">ok</code> means a curated fixture loaded.</li>
+      <li><code class="language-plaintext highlighter-rouge">skipped</code> means the tier’s infrastructure is not present. Do <strong>not</strong> treat a
+skipped probe as green.</li>
+    </ul>
+  </li>
+  <li>
+    <p><strong>Enable the tiers for proposals.</strong> With the probes green, <code class="language-plaintext highlighter-rouge">approve_proposal</code>
+offers the tier and an editable USD cap; the human selects Tier 1 or Tier 2
+and the budget. To make a real tier the default for unattended cycles, set
+<code class="language-plaintext highlighter-rouge">EXPERIMENT_DEFAULT_TIER</code> on the worker (Terraform variable
+<code class="language-plaintext highlighter-rouge">experiment_default_tier</code>, default <code class="language-plaintext highlighter-rouge">0</code>).</p>
+  </li>
+</ol>
+
+<h2 id="rollback">Rollback</h2>
+
+<p>Set <code class="language-plaintext highlighter-rouge">experiment_tier1_enabled = false</code> (and Tier 2) and apply. The broker
+service and its DNS zone are removed; the API and worker keep no broker env, and
+an evaluation that requests a real tier degrades to Tier 0 with the reason
+recorded. Keep <code class="language-plaintext highlighter-rouge">experiment_broker_token</code> and its versions: re-enabling reuses
+them, and rotating is cheaper than re-seeding.</p>
+
+<h2 id="default-caps">Default caps</h2>
+
+<p>Per-run, enforced by the broker against a durable ledger:</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Cap</th>
+      <th>Default</th>
+      <th>Override (Terraform)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>requests</td>
+      <td>40</td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_cap_max_requests</code></td>
+    </tr>
+    <tr>
+      <td>input tokens</td>
+      <td>60,000</td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_cap_max_input_tokens</code></td>
+    </tr>
+    <tr>
+      <td>output tokens</td>
+      <td>20,000</td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_cap_max_output_tokens</code></td>
+    </tr>
+    <tr>
+      <td>USD</td>
+      <td>$0.50 per run</td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_cap_max_usd</code> (a human may lower it at the gate)</td>
+    </tr>
+    <tr>
+      <td>wall clock</td>
+      <td>900 s</td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_cap_wall_clock_seconds</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Server-side maxima (<code class="language-plaintext highlighter-rouge">EXPERIMENT_SERVER_MAX_*</code>) bound a compromised worker; they
+are not meant to be raised casually. Brokered spend is also added to the cycle’s
+per-cycle USD cap, so a cycle stops with <code class="language-plaintext highlighter-rouge">stopped_by_budget</code> when the budget is
+exhausted.</p>
+
+<h2 id="monthly-cost-drivers">Monthly cost drivers</h2>
+
+<p>There is no fixed monthly platform fee. The cost drivers are:</p>
+
+<ul>
+  <li><strong>Provider tokens.</strong> This is the dominant cost. A single Tier 1 run is a few
+cents at the default caps; the USD cap is the hard bound, not a forecast.
+Prices come from <code class="language-plaintext highlighter-rouge">config/experiment_model_prices.json</code> (USD per 1M tokens,
+reviewed with the model allow-list; unknown models are refused).</li>
+  <li><strong>Broker Cloud Run.</strong> Scales to zero (<code class="language-plaintext highlighter-rouge">min_instance_count = 0</code>), so idle cost
+is ~0. It runs only during a brokered call; set
+<code class="language-plaintext highlighter-rouge">experiment_broker_max_instances</code> (default 3) to bound concurrency.</li>
+  <li><strong>Experiment Cloud Run Job.</strong> One short execution per Tier 1 run, bounded by
+<code class="language-plaintext highlighter-rouge">experiment_job_timeout</code> (Tier 2 needs it &gt;= 1200 s).</li>
+  <li><strong>Neo4j ledger.</strong> One small node per run in the application namespace; no new
+infrastructure.</li>
+  <li><strong>GCS.</strong> Script inputs/outputs (30-day lifecycle) and, for Tier 2, the
+read-only dataset objects.</li>
+</ul>
+
+<p>The price table is an estimate, not a bill. Re-check the provider pricing pages
+when the model allow-list changes.</p>
+
+<h2 id="troubleshooting">Troubleshooting</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Symptom</th>
+      <th>Check</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">sandbox-check</code> says Tier 1 <code class="language-plaintext highlighter-rouge">skipped</code></td>
+      <td><code class="language-plaintext highlighter-rouge">experiment_tier1_enabled</code> applied, and the rotation workflow ran (the placeholder seed is refused)</td>
+    </tr>
+    <tr>
+      <td>Tier 1 probe fails <code class="language-plaintext highlighter-rouge">connectivity</code> from the Job</td>
+      <td>the private <code class="language-plaintext highlighter-rouge">*.&lt;region&gt;.run.app</code> zone exists in the experiment VPC and the Private Google Access allow is present</td>
+    </tr>
+    <tr>
+      <td>Tier 1 probe returns 401/403</td>
+      <td>the ID-token audience is the broker URL and the experiment SA holds <code class="language-plaintext highlighter-rouge">run.invoker</code> on the broker</td>
+    </tr>
+    <tr>
+      <td>Tier 1 probe returns 503</td>
+      <td>the broker has no ledger (Neo4j unreachable) or no signing secret</td>
+    </tr>
+    <tr>
+      <td>Every call is <code class="language-plaintext highlighter-rouge">cap_usd</code> at $0.00</td>
+      <td>the model has no price entry; add it to the price table</td>
+    </tr>
+    <tr>
+      <td>A run hit a cap</td>
+      <td>the <code class="language-plaintext highlighter-rouge">EvaluationResult</code>/provenance records the tier, usage and cost; the review gate shows it</td>
+    </tr>
+  </tbody>
+</table>
