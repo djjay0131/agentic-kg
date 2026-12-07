@@ -2,7 +2,7 @@
 
 <p><strong>Applies to:</strong> the GitHub Actions workflows for the staging stack in GCP
 project <code class="language-plaintext highlighter-rouge">vt-gcp-00042</code>. Decision record:
-<a href="https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0014-split-staging-deploy-approvals.md">ADR-0014</a>.</p>
+<a href="https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0015-split-staging-deploy-approvals.md">ADR-0015</a>.</p>
 
 <h2 id="two-staging-environments">Two staging environments</h2>
 
@@ -79,10 +79,22 @@ gate for changes to infrastructure, IAM, secrets and live credentials.</p>
       <td>yes — generates and rolls the Neo4j password</td>
     </tr>
     <tr>
+      <td><code class="language-plaintext highlighter-rouge">rotate-experiment-broker-token.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">rotate</code></td>
+      <td><code class="language-plaintext highlighter-rouge">staging-infra</code></td>
+      <td>yes — generates and rolls the experiment broker signing key</td>
+    </tr>
+    <tr>
       <td><code class="language-plaintext highlighter-rouge">deploy-master.yml</code></td>
       <td><code class="language-plaintext highlighter-rouge">deploy-staging</code></td>
       <td><code class="language-plaintext highlighter-rouge">staging</code></td>
       <td>no — image + labels only</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">deploy-master.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">post-deploy-ui-tests</code></td>
+      <td><code class="language-plaintext highlighter-rouge">staging</code></td>
+      <td>no — read-only UI suite through IAP</td>
     </tr>
     <tr>
       <td><code class="language-plaintext highlighter-rouge">deploy-branch.yml</code></td>
@@ -101,6 +113,12 @@ gate for changes to infrastructure, IAM, secrets and live credentials.</p>
       <td><code class="language-plaintext highlighter-rouge">diagnose</code></td>
       <td><code class="language-plaintext highlighter-rouge">staging</code></td>
       <td>no — read-only</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">ui-tests.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">ui-tests</code></td>
+      <td><code class="language-plaintext highlighter-rouge">staging</code></td>
+      <td>no — read-only UI suite through IAP</td>
     </tr>
     <tr>
       <td><code class="language-plaintext highlighter-rouge">deploy-tag.yml</code></td>
