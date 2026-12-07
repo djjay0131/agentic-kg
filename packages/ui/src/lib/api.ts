@@ -307,6 +307,9 @@ export interface WorkflowStatus {
   dispatched_at?: string;
   worker_started_at?: string;
   heartbeat_at?: string;
+  failure_kind?: string;
+  retryable?: boolean;
+  dispatch_latency_seconds?: number | null;
 }
 
 export interface WorkflowRecommendation {
@@ -377,6 +380,9 @@ export interface WorkflowState {
   dispatched_at?: string;
   worker_started_at?: string;
   heartbeat_at?: string;
+  failure_kind?: string;
+  retryable?: boolean;
+  dispatch_latency_seconds?: number | null;
 }
 
 export interface StartWorkflowResponse {
@@ -724,6 +730,11 @@ export const api = {
 
   retryEvaluation: (runId: string) =>
     fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}/evaluation/retry`, {
+      method: 'POST',
+    }),
+
+  retryStep: (runId: string) =>
+    fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}/retry`, {
       method: 'POST',
     }),
 

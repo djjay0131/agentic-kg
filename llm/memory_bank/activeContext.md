@@ -7,6 +7,48 @@ Last updated: 2026-12-07
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Slow-starting worker + retryable dispatch failure (2026-12-07, T75)
+
+`fix/dispatch-watchdog-late-worker` fixes the staging run e3c5d87e: a
+`select_problem` decision dispatched at 03:19:00.7 started its worker at
+03:21:14.8, 134 s after dispatch and 14 s after the old 120 s watchdog had
+already failed the run.
+
+- **Late worker wins.** A watchdog failure is now a distinct recoverable state
+  (`failure_kind=dispatch_watchdog`, `retryable=true`), not an error. When the
+  dispatched worker finally reports its start/heartbeat, it clears that specific
+  failure under the revision compare-and-set and proceeds to the next gate.
+- **Watchdog is evidence-based.** Default 300 s
+  (`WORKFLOW_DISPATCH_WATCHDOG_SECONDS`) plus a 600 s hard ceiling
+  (`WORKFLOW_DISPATCH_HARD_CEILING_SECONDS`). `POST .../jobs/<job>:run` returns
+  an Operation, not an Execution; the watchdog now resolves it with the #173
+  helpers (`is_operation` / `operation_execution_name` / `ExecutionOperationError`)
+  and persists `job_operation` beside the resolved `job_execution`. A pending
+  operation is still starting; a done operation with `error` fails retryable
+  naming that error; a done operation's response Execution is read and judged.
+  Nothing waits for the hard ceiling when the platform already says it failed.
+  The pre-start lease no longer expires a run whose worker never started.
+- **Ownership is shape-aware.** The stored operation/execution name and the
+  worker's short `CLOUD_RUN_EXECUTION` are normalised to the execution short
+  name; a worker for the same run id may clear the watchdog when the stored name
+  cannot be resolved (an operation), and a genuinely different resolved
+  execution (a superseded retry) is refused. This is the review fix: comparing
+  the raw operation path to the short name never matched on staging.
+- **Retry step.** `POST /api/agents/workflows/{id}/retry` (UI: Retry step) and
+  `WorkflowRunner.retry_step` re-dispatch the same step from the saved decision
+  without re-asking the gate: start (ranking), select_problem (continuation),
+  approve_proposal (evaluation), review-approve (synthesis). Real errors are
+  refused (409).
+- **Latency.** Dispatch-to-worker-start seconds are stored per step and appended
+  to the activity log; no T73 latency summary exists on master, so this only
+  logs.
+- Tests: real Cloud Run Admin v2 Operation/Execution fixtures over the real
+  `CloudRunJobClient` and an `httpx.MockTransport` (late short-named worker
+  clears an operation-named failure; pending operation past the soft bound;
+  done operation with an error; done operation resolving a failed execution;
+  superseded worker refused after Retry), plus the compiled-graph retry and the
+  API mirror.
+
 ## Warm staging + faster cold start + deploy latency check (2026-12-07, T73)
 
 `perf/staging-warm-and-latency-check` fixes the "first visit after idle is

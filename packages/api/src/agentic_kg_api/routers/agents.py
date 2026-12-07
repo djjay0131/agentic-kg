@@ -120,6 +120,11 @@ class WorkflowStatusResponse(BaseModel):
     dispatched_at: str = ""
     worker_started_at: str = ""
     heartbeat_at: str = ""
+    #: Why the run failed, when it did. ``dispatch_watchdog`` / ``worker_lost``
+    #: are recoverable and expose ``retryable``; any other kind is a real error.
+    failure_kind: str = ""
+    retryable: bool = False
+    dispatch_latency_seconds: Optional[float] = None
 
 
 class WorkflowStateResponse(BaseModel):
@@ -160,6 +165,11 @@ class WorkflowStateResponse(BaseModel):
     worker_started_at: str = ""
     heartbeat_at: str = ""
     lease_until: str = ""
+    #: Why the run failed, when it did. ``dispatch_watchdog`` / ``worker_lost``
+    #: are recoverable and expose ``retryable``; any other kind is a real error.
+    failure_kind: str = ""
+    retryable: bool = False
+    dispatch_latency_seconds: Optional[float] = None
 
 
 # --- Helpers ---
@@ -184,6 +194,24 @@ def _gate_recommendation(
         return None
     recommendation = build_recommendation(gate, state)
     return recommendation.model_dump(mode="json") if recommendation else None
+
+
+def _failure_fields(meta: dict[str, Any]) -> dict[str, Any]:
+    """Recoverable-failure evidence for a list/detail row.
+
+    ``failure_kind`` lets the UI tell a real error from a dispatch/worker
+    failure a human can retry, and ``retryable`` gates the Retry step action.
+    """
+    latency = meta.get("dispatch_latency_seconds")
+    try:
+        latency_value = float(latency) if latency is not None else None
+    except (TypeError, ValueError):
+        latency_value = None
+    return {
+        "failure_kind": str(meta.get("failure_kind") or ""),
+        "retryable": bool(meta.get("retryable")),
+        "dispatch_latency_seconds": latency_value,
+    }
 
 
 def _experiment_fields(state: dict[str, Any]) -> dict[str, Any]:
@@ -243,6 +271,7 @@ def _state_response(runner: Any, state: dict[str, Any]) -> WorkflowStateResponse
         worker_started_at=str(meta.get("worker_started_at") or ""),
         heartbeat_at=str(meta.get("heartbeat_at") or ""),
         lease_until=str(meta.get("lease_until") or ""),
+        **_failure_fields(meta),
         **_experiment_fields(state),
     )
 
@@ -331,6 +360,7 @@ async def list_workflows(
                 dispatched_at=w.get("dispatched_at", ""),
                 worker_started_at=w.get("worker_started_at", ""),
                 heartbeat_at=w.get("heartbeat_at", ""),
+                **_failure_fields(w),
             )
         )
     logger.info(
@@ -400,6 +430,7 @@ async def get_workflow(run_id: str) -> WorkflowStateResponse:
         worker_started_at=str(meta.get("worker_started_at") or ""),
         heartbeat_at=str(meta.get("heartbeat_at") or ""),
         lease_until=str(meta.get("lease_until") or ""),
+        **_failure_fields(meta),
         **_experiment_fields(state),
     )
     logger.info(
@@ -469,12 +500,13 @@ async def submit_checkpoint(
             dispatch_result=str(meta.get("dispatch_result") or ""),
             job_execution=str(meta.get("job_execution") or ""),
             dispatch_error=str(meta.get("dispatch_error") or ""),
-            dispatched_at=str(meta.get("dispatched_at") or ""),
-            worker_started_at=str(meta.get("worker_started_at") or ""),
-            heartbeat_at=str(meta.get("heartbeat_at") or ""),
-            lease_until=str(meta.get("lease_until") or ""),
-            **_experiment_fields(state),
-        )
+        dispatched_at=str(meta.get("dispatched_at") or ""),
+        worker_started_at=str(meta.get("worker_started_at") or ""),
+        heartbeat_at=str(meta.get("heartbeat_at") or ""),
+        lease_until=str(meta.get("lease_until") or ""),
+        **_failure_fields(meta),
+        **_experiment_fields(state),
+    )
     except GateMismatchError as exc:
         raise _conflict_response(exc)
     except WorkflowConflictError as exc:
@@ -517,6 +549,42 @@ async def retry_evaluation(run_id: str) -> WorkflowStateResponse:
         raise HTTPException(status_code=409, detail={"message": str(exc)})
     except Exception as e:
         logger.error(f"Evaluation retry failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/workflows/{run_id}/retry",
+    status_code=202,
+)
+async def retry_step(run_id: str) -> WorkflowStateResponse:
+    """Retry the step a dispatch/worker failure interrupted.
+
+    A run failed because no worker started (or the worker died) keeps its
+    applied gate decision; this re-dispatches that same step without asking the
+    human to decide the gate again. Covers ranking (start), continuation
+    (select_problem), evaluation (approve_proposal) and synthesis
+    (review_evaluation). A run that failed for a real error answers 409.
+    """
+    runner = _get_runner()
+    try:
+        state, dispatched = await runner.retry_step(run_id)
+        await ws_manager.send_step_update(
+            run_id,
+            step=str(state.get("current_step") or ""),
+            status="retried",
+            data={"dispatched": dispatched},
+        )
+        return _state_response(runner, state)
+    except GateMismatchError as exc:
+        raise _conflict_response(exc)
+    except WorkflowConflictError as exc:
+        raise _conflict_response(exc)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Workflow {run_id} not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"message": str(exc)})
+    except Exception as e:
+        logger.error(f"Step retry failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

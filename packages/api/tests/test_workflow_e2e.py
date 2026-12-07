@@ -1101,6 +1101,79 @@ def test_dispatched_worker_that_never_starts_is_failed_on_read(harness, monkeypa
     assert "execution-dead" in reason
 
 
+def test_retry_step_redispatches_a_watchdog_failure_through_the_api(
+    harness, monkeypatch
+):
+    """The API mirror of a human Retry step: 202, running, then the next gate."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "1")
+    client: TestClient = harness["client"]
+    dispatcher = _OutcomeDispatcher(
+        DispatchOutcome(dispatched=True, execution="execution-retry")
+    )
+    runner = _build_runner(
+        harness["llm"],
+        harness["store"],
+        outputs=harness["outputs"],
+        dispatcher=dispatcher,
+    )
+    agents.set_workflow_runner(runner)
+
+    run_id = _start(client, max_problems=20)
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+
+    failed = client.get(f"/api/agents/workflows/{run_id}").json()
+    assert failed["status"] == WorkflowStatus.FAILED.value
+    assert failed["failure_kind"] == "dispatch_watchdog"
+    assert failed["retryable"] is True
+
+    retry = client.post(f"/api/agents/workflows/{run_id}/retry")
+    assert retry.status_code == 202, retry.text
+    body = retry.json()
+    assert body["status"] == WorkflowStatus.RUNNING.value
+    assert body["retryable"] is False
+    assert dispatcher.calls[-1] == (run_id, "start")
+
+    runner.record_worker_start(run_id, execution="execution-retry")
+    asyncio.run(runner.advance_workflow(run_id))
+    detail = client.get(f"/api/agents/workflows/{run_id}").json()
+    assert detail["status"] == WorkflowStatus.WAITING_CHECKPOINT.value
+    assert detail["current_step"] == "select_problem"
+    assert detail["dispatch_latency_seconds"] is not None
+
+
+def test_retry_step_refuses_a_real_failure_through_the_api(harness):
+    """A real error is not offered a retry; the endpoint answers 409."""
+    import asyncio
+
+    client: TestClient = harness["client"]
+    runner = _build_runner(
+        harness["llm"],
+        harness["store"],
+        outputs=harness["outputs"],
+        dispatcher=_OutcomeDispatcher(
+            DispatchOutcome(dispatched=True, execution="execution-real")
+        ),
+    )
+    agents.set_workflow_runner(runner)
+    run_id = _start(client, max_problems=20)
+    asyncio.run(
+        runner._mark_failed(
+            run_id,
+            {"configurable": {"thread_id": run_id}},
+            "LLMTruncationError: output token limit hit",
+        )
+    )
+
+    retry = client.post(f"/api/agents/workflows/{run_id}/retry")
+    assert retry.status_code == 409, retry.text
+
+
 def test_dispatched_worker_runs_to_the_next_gate_through_the_api(harness):
     import asyncio
 
