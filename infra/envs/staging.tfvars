@@ -74,21 +74,25 @@ ingest_ledger_dir    = "/mnt/ledger/staging"
 
 # Experiment execution (ADR-0010). Cloud Run has no Docker daemon, so staging
 # runs the EvaluationAgent's generated code in a dedicated Cloud Run Job.
+# Tier 2 needs at least experiment_tier2_timeout_seconds (1200 s), so the Job
+# timeout is 1200 s here, as docs/operations/enable-real-experiments-runbook.md
+# prescribes.
 experiment_backend     = "cloudrun_job"
 experiment_bucket      = "vt-gcp-00042-agentic-kg-experiments"
 experiment_gcs_prefix  = "staging"
 experiment_job_memory  = "2Gi"
 experiment_job_cpu     = "1"
-experiment_job_timeout = 300
+experiment_job_timeout = 1200
 
-# Real experiment tiers (ADR-0014 amendment). Both are OFF here: this PR is
-# disabled-by-default scaffolding. Enable Tier 1 in one reviewed apply (it
-# creates the internal broker, its identity, scoped secret/network grants and
-# the private *.run.app DNS zone), then follow
-# docs/operations/enable-real-experiments-runbook.md. Tier 2 also needs the
-# curated-datasets bucket and a longer experiment_job_timeout.
-experiment_tier1_enabled = false
-experiment_tier2_enabled = false
+# Real experiment tiers (ADR-0014 amendment). Staging turns both on, following
+# docs/operations/enable-real-experiments-runbook.md: one reviewed apply creates
+# the internal broker, its identity, scoped secret/network grants, the private
+# *.run.app DNS zone and (Tier 2) the curated-datasets bucket wiring. The tiers
+# stay available-but-not-forced; a human still picks the tier and USD cap at the
+# approve_proposal gate. prod.tfvars is unchanged.
+experiment_tier1_enabled   = true
+experiment_tier2_enabled   = true
+experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"
 
 # Nightly pipeline (nightly-pipeline P1, ADR-0008). Enabled for staging only;
 # creates the runs bucket, the nightly SA, the nightly Cloud Run Job, the
