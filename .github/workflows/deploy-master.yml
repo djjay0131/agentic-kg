@@ -529,6 +529,57 @@ jobs:
           CHECK_JOB: ${{ needs.changes.outputs.job }}
         run: ./scripts/assert_deploy_parity.sh
 
+      # Turn "staging feels slow" into a number. The API is private (ADR-0012),
+      # so the probe runs inside the existing ingest Job — the same identity
+      # path llm-check / sandbox-check already use — and mints a Cloud Run ID
+      # token. It reports the cold-start TTFB of the first /health request and
+      # the median/p95 of ~20 warm requests to the main read endpoints. Only a
+      # warm p95 over the threshold fails the deploy; cold start is reported,
+      # not gated. The UI is behind IAP and is measured by post-deploy-ui-tests.
+      - name: Latency check (warm API read endpoints)
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.job == 'true'
+        env:
+          LATENCY_P95_THRESHOLD_MS: ${{ vars.STAGING_LATENCY_P95_THRESHOLD_MS || '2000' }}
+          LATENCY_REQUESTS: ${{ vars.STAGING_LATENCY_REQUESTS || '20' }}
+        run: |
+          set -euo pipefail
+          JOB="agentic-kg-ingest-staging"
+          if ! gcloud run jobs describe "$JOB" --region=${{ env.REGION }} >/dev/null 2>&1; then
+            echo "::error::$JOB does not exist; cannot run the latency check"
+            exit 1
+          fi
+          API_URL="$(gcloud run services describe agentic-kg-api-staging \
+            --region=${{ env.REGION }} --format='value(status.url)')"
+          if [ -z "$API_URL" ]; then
+            echo "::error::could not resolve the staging API URL"
+            exit 1
+          fi
+          EXEC_RC=0
+          if ! gcloud run jobs execute "$JOB" \
+              --args=latency-check,--url="${API_URL}",--threshold-ms="${LATENCY_P95_THRESHOLD_MS}",--requests="${LATENCY_REQUESTS}",--markdown \
+              --region=${{ env.REGION }} --wait; then
+            EXEC_RC=1
+            echo "::error::latency check failed (warm p95 over ${LATENCY_P95_THRESHOLD_MS} ms, or the probe could not run); see the execution logs"
+          fi
+          EXECUTION="$(gcloud run jobs executions list --job "$JOB" \
+            --region=${{ env.REGION }} --limit=1 --format='value(name)')"
+          FAILED="$(gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format='value(status.failedCount)')"
+          LOGS="$RUNNER_TEMP/latency-${EXECUTION}.log"
+          gcloud logging read \
+            "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${JOB}\" AND labels.\"run.googleapis.com/execution_name\"=\"${EXECUTION}\"" \
+            --project="${PROJECT_ID}" --limit=400 --order=asc \
+            --format='value(textPayload)' > "$LOGS" 2>/dev/null || true
+          # Put the table on the job summary (the probe prints markdown).
+          if grep -q "Staging API latency check" "$LOGS"; then
+            sed -n '/## Staging API latency check/,$p' "$LOGS" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${EXEC_RC}" != "0" ] || [ "${FAILED:-0}" != "0" ]; then
+            cat "$LOGS" || true
+            echo "::error::latency check execution ${EXECUTION} failed (failedCount=${FAILED:-unknown})"
+            exit 1
+          fi
+
       - name: Get staging URLs
         id: urls
         run: |
@@ -661,6 +712,24 @@ jobs:
             --iam-account="$E2E_SERVICE_ACCOUNT" \
             "$CLAIM" "$RUNNER_TEMP/e2e-iap.jwt"
           rm -f "$CLAIM"
+
+      - name: Measure UI time-to-first-byte (IAP)
+        if: steps.probe.outputs.exists == 'true'
+        env:
+          UI_URL: ${{ steps.probe.outputs.ui_url }}
+        run: |
+          set -euo pipefail
+          # The UI is behind IAP, so only this job (which mints an authorized
+          # IAP JWT) can measure it. TTFB is reported, not gating. Warm API read
+          # latency is measured by the deploy Job's latency check.
+          JWT="$(cat "$RUNNER_TEMP/e2e-iap.jwt")"
+          TTFB="$(curl -sS -o /dev/null -w '%{time_starttransfer}' \
+            -H "Authorization: Bearer ${JWT}" "${UI_URL}/" || true)"
+          {
+            echo "## Staging UI latency"
+            echo ""
+            echo "- First request TTFB through IAP: ${TTFB:-unavailable} s (reported, not gating)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run the post-deploy UI suite
         if: steps.probe.outputs.exists == 'true'

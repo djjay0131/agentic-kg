@@ -171,6 +171,14 @@ def main() -> None:
 
         cli_main(argv)
         return
+    if argv[:1] == ["latency-check"]:
+        # Deploy-time latency probe. The API is private (ADR-0012); this Job's
+        # identity already has run.invoker, so it can measure the deployed API
+        # through the same path the other post-deploy checks use.
+        from agentic_kg.cli import main as cli_main
+
+        cli_main(argv)
+        return
     if argv[:1] == ["workflow"]:
         # Asynchronous workflow worker: ``workflow resume <run_id>``. The API
         # starts this with an execution-time args override on the same image.

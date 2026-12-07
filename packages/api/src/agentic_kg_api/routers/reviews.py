@@ -3,17 +3,15 @@
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-
 from agentic_kg.knowledge_graph.models import (
     PendingReview,
     ReviewResolution,
 )
-from agentic_kg.knowledge_graph.review_queue import (
-    ReviewQueueService,
-    ReviewNotFoundError,
-)
+from fastapi import APIRouter, Depends, HTTPException, Query
 
+# ReviewQueueService and ReviewNotFoundError are imported lazily inside the
+# endpoints: the review_queue module pulls in the matching agents (and
+# langgraph), which is not needed to start serving the rest of the API.
 from agentic_kg_api.dependencies import current_user, get_review_queue
 from agentic_kg_api.schemas import (
     AgentContextResponse,
@@ -26,6 +24,17 @@ from agentic_kg_api.schemas import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
+
+
+def _review_not_found_error():
+    """Resolve the lazily-imported ``ReviewNotFoundError`` for ``except`` clauses.
+
+    Evaluated only when an exception is being matched, so importing the review
+    queue (and the matching agents it pulls in) does not happen at module load.
+    """
+    from agentic_kg.knowledge_graph.review_queue import ReviewNotFoundError
+
+    return ReviewNotFoundError
 
 
 # =============================================================================
@@ -112,7 +121,7 @@ async def list_pending_reviews(
     priority: Optional[int] = Query(
         default=None, ge=1, le=10, description="Max priority (1=highest)"
     ),
-    queue_service: ReviewQueueService = Depends(get_review_queue),
+    queue_service=Depends(get_review_queue),
 ) -> PendingReviewListResponse:
     """
     List pending reviews sorted by priority and SLA deadline.
@@ -146,13 +155,13 @@ async def list_pending_reviews(
 @router.get("/{review_id}", response_model=PendingReviewDetail)
 async def get_review(
     review_id: str,
-    queue_service: ReviewQueueService = Depends(get_review_queue),
+    queue_service=Depends(get_review_queue),
 ) -> PendingReviewDetail:
     """Get full detail of a pending review including agent debate context."""
     try:
         review = await queue_service.get_by_id(review_id)
         return _review_to_detail(review)
-    except ReviewNotFoundError:
+    except _review_not_found_error():
         raise HTTPException(status_code=404, detail=f"Review not found: {review_id}")
     except Exception as e:
         logger.error(f"Failed to get review {review_id}: {e}")
@@ -168,7 +177,7 @@ async def get_review(
 async def assign_review(
     review_id: str,
     user_id: str = Depends(current_user),
-    queue_service: ReviewQueueService = Depends(get_review_queue),
+    queue_service=Depends(get_review_queue),
 ) -> PendingReviewDetail:
     """
     Assign a review to the current user.
@@ -179,7 +188,7 @@ async def assign_review(
         review = await queue_service.assign(review_id, user_id)
         logger.info(f"[ReviewAPI] Assigned review {review_id} to user {user_id}")
         return _review_to_detail(review)
-    except ReviewNotFoundError:
+    except _review_not_found_error():
         raise HTTPException(status_code=404, detail=f"Review not found: {review_id}")
     except Exception as e:
         logger.error(f"Failed to assign review {review_id}: {e}")
@@ -195,7 +204,7 @@ async def assign_review(
 async def unassign_review(
     review_id: str,
     user_id: str = Depends(current_user),
-    queue_service: ReviewQueueService = Depends(get_review_queue),
+    queue_service=Depends(get_review_queue),
 ) -> PendingReviewDetail:
     """
     Unassign a review (return to pending).
@@ -206,7 +215,7 @@ async def unassign_review(
         review = await queue_service.unassign(review_id)
         logger.info(f"[ReviewAPI] Unassigned review {review_id} by user {user_id}")
         return _review_to_detail(review)
-    except ReviewNotFoundError:
+    except _review_not_found_error():
         raise HTTPException(status_code=404, detail=f"Review not found: {review_id}")
     except Exception as e:
         logger.error(f"Failed to unassign review {review_id}: {e}")
@@ -223,7 +232,7 @@ async def resolve_review(
     review_id: str,
     request: ReviewResolutionRequest,
     user_id: str = Depends(current_user),
-    queue_service: ReviewQueueService = Depends(get_review_queue),
+    queue_service=Depends(get_review_queue),
 ) -> PendingReviewDetail:
     """
     Resolve a pending review with a decision.
@@ -263,7 +272,7 @@ async def resolve_review(
             f"resolution={resolution.value}, concept_id={request.concept_id}, by={user_id}"
         )
         return _review_to_detail(review)
-    except ReviewNotFoundError:
+    except _review_not_found_error():
         raise HTTPException(status_code=404, detail=f"Review not found: {review_id}")
     except Exception as e:
         logger.error(f"Failed to resolve review {review_id}: {e}")

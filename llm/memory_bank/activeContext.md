@@ -1,6 +1,6 @@
 # Active Context
 
-Last updated: 2026-11-28
+Last updated: 2026-12-07
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
@@ -48,6 +48,37 @@ already failed the run.
   done operation with an error; done operation resolving a failed execution;
   superseded worker refused after Retry), plus the compiled-graph retry and the
   API mirror.
+
+## Warm staging + faster cold start + deploy latency check (2026-12-07, T73)
+
+`perf/staging-warm-and-latency-check` fixes the "first visit after idle is
+15-25 s of Loading..." measured on 2026-12-06. The cost was scale-to-zero, not
+warm latency (0.4 s page, 0.1-0.3 s API).
+
+- **Warm instances.** `infra/envs/staging.tfvars` sets `api_min_instances = 1`
+  and `ui_min_instances = 1`. Both services set `cpu_idle = true` (required to
+  keep the throttled/idle-rate billing once `resources.limits` is set) and
+  `startup_cpu_boost = true`; each gains a startup probe (API → `/health`,
+  UI → TCP 3000, because the UI's `/health` proxies to the API).
+- **Cheap cold start anyway.** The API lifespan now schedules the workflow
+  runner build and `reconcile_stale_runs` in a background task; `/health` is a
+  lightweight liveness probe that never touches Neo4j and `/ready` is the deep
+  check. Heavy imports (LLM SDK path, extraction pipeline, review queue /
+  matching agents → langgraph) are deferred until used. Module import dropped
+  from ~1.88 s to ~1.44 s (cumulative importtime); lifespan startup is now
+  sub-millisecond instead of awaiting Neo4j + reconcile.
+- **Measured in CI.** `agentic-kg latency-check` runs in the staging ingest Job
+  after a deploy (private API, same identity as llm-check). It reports cold
+  TTFB (not gating) and median/p95 of ~20 warm requests to stats/problems/
+  workflows/graph, fails the deploy only when warm p95 exceeds
+  `STAGING_LATENCY_P95_THRESHOLD_MS` (default 2000), and prints a table to the
+  job summary. UI TTFB is measured by the IAP post-deploy job.
+- **Observability.** The request middleware emits one JSON `http_request` line
+  (route template, status, duration_ms, `cold_start` on an instance's first
+  non-probe request). Terraform adds a log-based distribution metric and a
+  Cloud Monitoring dashboard (latency p50/p95 by route, instance count,
+  startup latency, 5xx). Console link:
+  `docs/operations/observability.md`.
 
 ## Broker hardening — durable ledger + a concrete Tier 1 path (2026-12-06, T72)
 

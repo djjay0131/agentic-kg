@@ -86,3 +86,18 @@ output "nightly_notification_channel" {
   description = "Email notification channel for nightly run alerts (null when notifications or nightly are disabled)"
   value       = var.nightly_enabled && var.nightly_notify_enabled ? google_monitoring_notification_channel.nightly_email[0].name : null
 }
+
+# ---- Observability (latency-check follow-up) ------------------------------
+output "latency_dashboard_url" {
+  description = "Cloud Monitoring dashboard for API latency, instances, startup and 5xx (console link)"
+  value = format(
+    "https://console.cloud.google.com/monitoring/dashboards/builder/%s?project=%s",
+    element(split("/", google_monitoring_dashboard.api_latency.id), length(split("/", google_monitoring_dashboard.api_latency.id)) - 1),
+    var.project_id,
+  )
+}
+
+output "api_request_latency_metric" {
+  description = "Log-based distribution metric id for API request latency by route"
+  value       = google_logging_metric.api_request_latency.name
+}

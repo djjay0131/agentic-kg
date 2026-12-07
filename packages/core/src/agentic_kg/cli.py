@@ -963,6 +963,61 @@ def build_parser() -> argparse.ArgumentParser:
         "-v", "--verbose", action="store_true", help="Enable verbose logging",
     )
 
+    # latency-check command: measure the deployed API's cold TTFB and warm read
+    # latency. Run from the staging Job (private API, ADR-0012) after a deploy.
+    latency_check_cmd = subparsers.add_parser(
+        "latency-check",
+        help="Measure API cold TTFB and warm read latency; exit non-zero on slow p95",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Call the deployed API as the Job's runtime identity (mints a Cloud "
+            "Run ID token). Reports the cold-start time-to-first-byte of the "
+            "first /health request and the median/p95 of warm requests to the "
+            "main read endpoints (stats, problems, workflows, graph). Only a "
+            "warm p95 above --threshold-ms fails; cold start is reported, not "
+            "gated."
+        ),
+    )
+    latency_check_cmd.add_argument(
+        "--url", default=None,
+        help="API base URL (default: API_URL env).",
+    )
+    latency_check_cmd.add_argument(
+        "--requests", type=int, default=20,
+        help="Timed warm requests per endpoint (default: 20).",
+    )
+    latency_check_cmd.add_argument(
+        "--threshold-ms", type=float, default=2000.0,
+        help="Warm p95 (per endpoint and overall) above which to exit non-zero.",
+    )
+    latency_check_cmd.add_argument(
+        "--timeout", type=float, default=30.0,
+        help="Per-request timeout in seconds (default: 30).",
+    )
+    latency_check_cmd.add_argument(
+        "--ready-timeout", type=float, default=120.0,
+        help="Seconds to wait for /ready before measuring (default: 120).",
+    )
+    latency_check_cmd.add_argument(
+        "--endpoint", action="append", dest="endpoints", default=None,
+        help="Read endpoint path to probe (repeatable; default: the main four).",
+    )
+    latency_check_cmd.add_argument(
+        "--id-token", default=None,
+        help="Explicit Cloud Run ID token (default: metadata server / LATENCY_ID_TOKEN).",
+    )
+    latency_check_cmd.add_argument(
+        "--json", dest="json_output", action="store_true",
+        help="Print the full report as JSON.",
+    )
+    latency_check_cmd.add_argument(
+        "--markdown", action="store_true",
+        help="Print a GitHub job-summary markdown table.",
+    )
+    latency_check_cmd.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable verbose logging",
+    )
+
     # workflow command: run one asynchronous step (used by the Cloud Run Job).
     workflow_cmd = subparsers.add_parser(
         "workflow",
@@ -1820,6 +1875,33 @@ def run_llm_check(args) -> None:
         print(f"OK  {result.kind}: {result.provider} / {result.model}")
 
 
+def run_latency_check(args) -> None:
+    """Measure the deployed API's cold TTFB and warm read latency."""
+    from agentic_kg.latency_check import DEFAULT_ENDPOINTS
+    from agentic_kg.latency_check import main as latency_main
+
+    api_url = args.url or os.environ.get("API_URL", "")
+    if not api_url:
+        print("latency-check: no API URL (set --url or API_URL)", file=sys.stderr)
+        raise SystemExit(2)
+
+    identity_token = args.id_token or os.environ.get("LATENCY_ID_TOKEN") or None
+    endpoints = tuple(args.endpoints) if args.endpoints else DEFAULT_ENDPOINTS
+    raise SystemExit(
+        latency_main(
+            api_url=api_url,
+            endpoints=endpoints,
+            requests=args.requests,
+            threshold_ms=args.threshold_ms,
+            timeout=args.timeout,
+            ready_timeout=args.ready_timeout,
+            identity_token=identity_token,
+            as_json=args.json_output,
+            as_markdown=args.markdown,
+        )
+    )
+
+
 def run_sandbox_check(args) -> None:
     """Prove this process can use the experiment sandbox end to end.
 
@@ -2044,6 +2126,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         run_autonomy(args)
     elif args.command == "llm-check":
         run_llm_check(args)
+    elif args.command == "latency-check":
+        run_latency_check(args)
     elif args.command == "sandbox-check":
         run_sandbox_check(args)
     elif args.command == "workflow":

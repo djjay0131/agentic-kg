@@ -12,11 +12,6 @@ from agentic_kg.knowledge_graph.review_items import (
     CandidateReviewService,
     ReviewItemRepository,
 )
-from agentic_kg.knowledge_graph.review_queue import (
-    ReviewQueueService,
-    get_review_queue_service,
-    reset_review_queue_service,
-)
 from agentic_kg.knowledge_graph.search import SearchService, get_search_service
 from fastapi import Depends, Header, HTTPException
 
@@ -25,7 +20,11 @@ logger = logging.getLogger(__name__)
 _repository: Optional[Neo4jRepository] = None
 _search_service: Optional[SearchService] = None
 _relation_service: Optional[RelationService] = None
-_review_queue_service: Optional[ReviewQueueService] = None
+# ``review_queue`` pulls in the matching agents package, which imports
+# langgraph (~0.8 s of cold-start import). It is only needed when the review
+# endpoints are actually called, so it is imported lazily to keep API startup
+# and scale-from-zero faster.
+_review_queue_service: Optional[object] = None
 _agent_output_store: Optional[object] = None
 #: One read-only canonical reader per worker process. The Neo4j driver it holds
 #: is lazy and pool-backed, so caching it avoids opening a fresh driver on every
@@ -62,10 +61,17 @@ def get_relations() -> RelationService:
     return _relation_service
 
 
-def get_review_queue() -> ReviewQueueService:
-    """Get review queue service for API routes."""
+def get_review_queue():
+    """Get review queue service for API routes.
+
+    The service module imports the matching agents (and langgraph); import it
+    here, not at module load, so a cold API instance can serve read traffic
+    before that heavy dependency is needed.
+    """
     global _review_queue_service
     if _review_queue_service is None:
+        from agentic_kg.knowledge_graph.review_queue import get_review_queue_service
+
         repo = get_repo()
         _review_queue_service = get_review_queue_service(repo)
     return _review_queue_service
@@ -182,6 +188,8 @@ def reset_dependencies() -> None:
     _canonical_reader = None
     _research_cycle_service = None
     _agent_output_store = None
+    from agentic_kg.knowledge_graph.review_queue import reset_review_queue_service
+
     reset_review_queue_service()
 
 

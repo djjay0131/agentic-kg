@@ -475,6 +475,30 @@ resource "google_cloud_run_v2_service" "api" {
           memory = var.api_memory
           cpu    = var.api_cpu
         }
+        # Startup CPU boost gives a cold instance more CPU while the process
+        # imports modules and opens Neo4j, so a scale-from-zero or a new
+        # revision becomes ready sooner.
+        startup_cpu_boost = true
+        # CPU throttling: an idle warm instance (min_instance_count > 0) is
+        # billed at the cheaper "idle" rate; it still gets full CPU while it is
+        # handling a request or starting up. This is what makes keeping one
+        # instance warm affordable.
+        cpu_idle = true
+      }
+
+      # Startup probe: a revision only receives traffic once the lightweight
+      # /health liveness endpoint answers. /health deliberately does not touch
+      # Neo4j (that is /ready), so a slow database cannot keep a healthy
+      # revision out of rotation.
+      startup_probe {
+        http_get {
+          path = "/health"
+          port = 8000
+        }
+        initial_delay_seconds = 0
+        period_seconds        = 2
+        timeout_seconds       = 2
+        failure_threshold     = 15
       }
 
       env {
@@ -1973,6 +1997,22 @@ resource "google_cloud_run_v2_service" "ui" {
           memory = var.ui_memory
           cpu    = var.ui_cpu
         }
+        # Same cold-start and idle-billing posture as the API (see above).
+        startup_cpu_boost = true
+        cpu_idle          = true
+      }
+
+      # The Next.js server is ready when it accepts a TCP connection. Do not use
+      # /health here: the UI's /health is a proxy to the API, so it would tie
+      # UI readiness to the database.
+      startup_probe {
+        tcp_socket {
+          port = 3000
+        }
+        initial_delay_seconds = 1
+        period_seconds        = 2
+        timeout_seconds       = 2
+        failure_threshold     = 30
       }
 
       env {
@@ -3927,4 +3967,205 @@ resource "google_monitoring_alert_policy" "nightly_run" {
   ]
 
   depends_on = [google_project_service.apis]
+}
+
+# =============================================================================
+# Observability — API latency & health dashboard (latency-check follow-up)
+# =============================================================================
+# The API's request middleware emits one structured log line per request
+# (jsonPayload.event="http_request") with the route template, HTTP status,
+# duration_ms and a cold_start flag on the first request an instance serves.
+# A log-based distribution metric turns that into route-labelled latency, which
+# the dashboard below charts beside Cloud Run's own instance/startup/5xx
+# metrics. No new paid service is introduced: Cloud Logging and Cloud
+# Monitoring are already enabled, and a user log-based metric is billed only for
+# the log volume it indexes (the same request logs already retained).
+locals {
+  api_latency_metric_id = "agentic_kg_api_request_latency_${var.env}"
+}
+
+resource "google_logging_metric" "api_request_latency" {
+  project = var.project_id
+  name    = local.api_latency_metric_id
+
+  # Only the API's own structured request events, never text logs. The route
+  # template is what makes p50/p95 meaningful (parameterised paths collapse to
+  # one series). status and cold_start are kept as labels for filtering.
+  filter = join(" AND ", [
+    "resource.type=\"cloud_run_revision\"",
+    "resource.labels.service_name=\"agentic-kg-api-${var.env}\"",
+    "jsonPayload.event=\"http_request\"",
+  ])
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "DISTRIBUTION"
+    unit        = "ms"
+  }
+
+  value_extractor = "EXTRACT(jsonPayload.duration_ms)"
+
+  bucket_options {
+    exponential_buckets {
+      num_finite_buckets = 16
+      growth_factor      = 2
+      scale              = 25
+    }
+  }
+
+  label_extractors = {
+    route      = "EXTRACT(jsonPayload.route)"
+    status     = "EXTRACT(jsonPayload.status)"
+    cold_start = "EXTRACT(jsonPayload.cold_start)"
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_monitoring_dashboard" "api_latency" {
+  project = var.project_id
+
+  dashboard_json = jsonencode({
+    displayName = "Agentic KG API — latency & health (${var.env})"
+    mosaicLayout = {
+      columns = 12
+      tiles = [
+        {
+          width  = 6
+          height = 4
+          widget = {
+            title = "Request latency p50 by route (ms)"
+            xyChart = {
+              dataSets = [{
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "metric.type=\"logging.googleapis.com/user/${local.api_latency_metric_id}\" resource.type=\"cloud_run_revision\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_PERCENTILE_50"
+                      crossSeriesReducer = "REDUCE_MEAN"
+                      groupByFields      = ["metric.label.route"]
+                    }
+                  }
+                }
+                plotType = "LINE"
+              }]
+              yAxis        = { label = "ms", scale = "LINEAR" }
+              chartOptions = { mode = "COLOR" }
+            }
+          }
+        },
+        {
+          width  = 6
+          height = 4
+          xPos   = 6
+          widget = {
+            title = "Request latency p95 by route (ms)"
+            xyChart = {
+              dataSets = [{
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "metric.type=\"logging.googleapis.com/user/${local.api_latency_metric_id}\" resource.type=\"cloud_run_revision\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_PERCENTILE_95"
+                      crossSeriesReducer = "REDUCE_MEAN"
+                      groupByFields      = ["metric.label.route"]
+                    }
+                  }
+                }
+                plotType = "LINE"
+              }]
+              yAxis        = { label = "ms", scale = "LINEAR" }
+              chartOptions = { mode = "COLOR" }
+            }
+          }
+        },
+        {
+          width  = 6
+          height = 4
+          yPos   = 4
+          widget = {
+            title = "Instance count (warm instances)"
+            xyChart = {
+              dataSets = [{
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "metric.type=\"run.googleapis.com/container/instance_count\" resource.type=\"cloud_run_revision\" resource.label.service_name=\"agentic-kg-api-${var.env}\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_MAX"
+                      crossSeriesReducer = "REDUCE_SUM"
+                      groupByFields      = ["resource.label.revision_name"]
+                    }
+                  }
+                }
+                plotType = "LINE"
+              }]
+              yAxis        = { label = "instances", scale = "LINEAR" }
+              chartOptions = { mode = "COLOR" }
+            }
+          }
+        },
+        {
+          width  = 6
+          height = 4
+          xPos   = 6
+          yPos   = 4
+          widget = {
+            title = "Container startup latency p50 (s)"
+            xyChart = {
+              dataSets = [{
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "metric.type=\"run.googleapis.com/container/startup_latencies\" resource.type=\"cloud_run_revision\" resource.label.service_name=\"agentic-kg-api-${var.env}\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_PERCENTILE_50"
+                      crossSeriesReducer = "REDUCE_MEAN"
+                      groupByFields      = ["resource.label.revision_name"]
+                    }
+                  }
+                }
+                plotType = "LINE"
+              }]
+              yAxis        = { label = "s", scale = "LINEAR" }
+              chartOptions = { mode = "COLOR" }
+            }
+          }
+        },
+        {
+          width  = 12
+          height = 4
+          yPos   = 8
+          widget = {
+            title = "5xx rate (requests/s)"
+            xyChart = {
+              dataSets = [{
+                timeSeriesQuery = {
+                  timeSeriesFilter = {
+                    filter = "metric.type=\"run.googleapis.com/request_count\" resource.type=\"cloud_run_revision\" resource.label.service_name=\"agentic-kg-api-${var.env}\" metric.label.response_code_class=\"5xx\""
+                    aggregation = {
+                      alignmentPeriod    = "60s"
+                      perSeriesAligner   = "ALIGN_RATE"
+                      crossSeriesReducer = "REDUCE_SUM"
+                      groupByFields      = ["resource.label.revision_name"]
+                    }
+                  }
+                }
+                plotType = "LINE"
+              }]
+              yAxis        = { label = "req/s", scale = "LINEAR" }
+              chartOptions = { mode = "COLOR" }
+            }
+          }
+        },
+      ]
+    }
+  })
+
+  depends_on = [
+    google_project_service.apis,
+    google_logging_metric.api_request_latency,
+  ]
 }

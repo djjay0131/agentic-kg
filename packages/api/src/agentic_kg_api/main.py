@@ -4,8 +4,14 @@ FastAPI application for Agentic Knowledge Graphs.
 Run with: uvicorn agentic_kg_api.main:app --reload
 """
 
+import asyncio
+import json
 import os
+import sys
+import threading
+import time
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from agentic_kg.logging_config import get_logger, setup_logging
 from fastapi import FastAPI, Request
@@ -53,12 +59,60 @@ setup_logging(
 logger = get_logger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Manage application lifecycle."""
-    logger.info("Starting Agentic KG API...")
+# --- Runtime readiness ------------------------------------------------------
+# `/health` is a liveness probe and must answer without touching Neo4j. The
+# deeper facts (the database answers, the workflow runner built) are cached here
+# and refreshed by the background initializer / the `/ready` endpoint. A cold
+# instance therefore starts serving immediately instead of blocking the
+# lifespan on Neo4j, the LLM client and ``reconcile_stale_runs``.
+_runtime_state: dict[str, object] = {
+    "neo4j_connected": False,
+    "workflow_runner_ready": False,
+}
+_runtime_state_lock = threading.Lock()
+_init_task: Optional[asyncio.Task] = None
 
-    # Initialize WorkflowRunner with shared dependencies
+# The first *user* request an instance serves is flagged cold_start=true so the
+# log-based latency metric can separate cold start from warm steady state. The
+# startup/liveness probes themselves do not consume the flag: otherwise the
+# infrastructure probe would always be the "cold" request and a real first
+# visit would look warm.
+_PROBE_PATHS = {"/health", "/ready", "/healthz", "/api/health"}
+_cold_start_lock = threading.Lock()
+_instance_served_user_request = False
+
+
+def _set_runtime_state(**changes: object) -> None:
+    with _runtime_state_lock:
+        _runtime_state.update(changes)
+
+
+def _runtime_snapshot() -> dict[str, object]:
+    with _runtime_state_lock:
+        return dict(_runtime_state)
+
+
+def _is_cold_start(path: str) -> bool:
+    """Return True exactly once per instance for a non-probe request."""
+    global _instance_served_user_request
+    if path in _PROBE_PATHS:
+        return False
+    with _cold_start_lock:
+        if not _instance_served_user_request:
+            _instance_served_user_request = True
+            return True
+        return False
+
+
+async def _initialize_runtime() -> None:
+    """Build the workflow runner and reconcile stale runs *after* serving starts.
+
+    Everything here (LLM SDK import and client construction, the durable
+    checkpointer, the background event bridge and the stale-run sweep) is not
+    needed to answer the first read request. Deferring it to the event loop
+    takes it off the startup critical path, which is what the 15-25 s "Loading"
+    was dominated by after an idle scale-to-zero.
+    """
     try:
         from agentic_kg.extraction.llm_client import create_llm_client
 
@@ -95,22 +149,44 @@ async def lifespan(app: FastAPI):
             dispatcher=dispatcher,
         )
         agents.set_workflow_runner(runner)
+        _set_runtime_state(workflow_runner_ready=True)
+        _set_runtime_state(neo4j_connected=bool(repo.verify_connectivity()))
+        setup_event_bridge()
+
         # Close runs a previous process left ``running`` with no resumable
-        # checkpoint; a human gate is still resumable and is left alone.
+        # checkpoint; a human gate is still resumable and is left alone. This is
+        # a one-time sweep and may take a moment, so it runs here rather than
+        # before the lifespan yields.
         stale = await runner.reconcile_stale_runs()
         if stale:
             logger.warning("marked %d stale workflow run(s) failed", len(stale))
-        setup_event_bridge()
         logger.info("WorkflowRunner initialized successfully")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - never take the whole API down
         logger.warning(
             f"WorkflowRunner initialization failed: {e}. "
             "Agent workflows will be unavailable."
         )
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage application lifecycle.
+
+    Startup only schedules the background initializer and returns, so uvicorn
+    begins serving (and Cloud Run's startup probe passes) before the expensive
+    work runs. Read endpoints need neither Neo4j connectivity nor the workflow
+    runner to be constructed. The deeper check is exposed at ``/ready``.
+    """
+    logger.info("Starting Agentic KG API...")
+
+    global _init_task
+    _init_task = asyncio.create_task(_initialize_runtime())
+
     yield
 
     logger.info("Shutting down Agentic KG API...")
+    if _init_task is not None and not _init_task.done():
+        _init_task.cancel()
     teardown_event_bridge()
     reset_dependencies()
 
@@ -133,26 +209,89 @@ app.add_middleware(
 )
 
 
-# Request logging middleware
+# Request logging middleware.
+#
+# One structured JSON line per request, written straight to stdout so Cloud
+# Logging parses it as jsonPayload regardless of the LOG_FORMAT used for the
+# rest of the app. The log-based metric `api_request_latency` reads
+# jsonPayload.duration_ms and groups by jsonPayload.route, so the *route
+# template* (e.g. /api/problems, not /api/problems/abc) is what is logged.
+def _route_template(request: Request) -> str:
+    route = request.scope.get("route")
+    template = getattr(route, "path", None)
+    if template:
+        return template
+    # Unmatched path (404) - keep the concrete path but bounded.
+    return request.url.path
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    """Log all HTTP requests with timing."""
-    import time
+    """Log every request as structured JSON with timing.
 
-    start_time = time.time()
+    ``cold_start`` is true on the first non-probe request this process serves,
+    which lets the latency dashboard distinguish the first hit after a new
+    revision from steady state. The startup/liveness probes do not consume it.
+    """
+    start = time.perf_counter()
     request_id = str(id(request))[-6:]  # Use last 6 digits of object id
+    method = request.method
+    path = request.url.path
+    cold_start = _is_cold_start(path)
 
-    logger.info(f"[{request_id}] {request.method} {request.url.path}")
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    except Exception:
+        duration_ms = round((time.perf_counter() - start) * 1000, 1)
+        _emit_request_log(
+            request_id=request_id,
+            method=method,
+            route=_route_template(request),
+            status=500,
+            duration_ms=duration_ms,
+            cold_start=cold_start,
+        )
+        raise
 
-    response = await call_next(request)
-
-    duration_ms = (time.time() - start_time) * 1000
-    logger.info(
-        f"[{request_id}] {request.method} {request.url.path} - "
-        f"Status: {response.status_code}, Duration: {duration_ms:.0f}ms"
+    duration_ms = round((time.perf_counter() - start) * 1000, 1)
+    _emit_request_log(
+        request_id=request_id,
+        method=method,
+        route=_route_template(request),
+        status=status,
+        duration_ms=duration_ms,
+        cold_start=cold_start,
     )
-
     return response
+
+
+def _emit_request_log(
+    *,
+    request_id: str,
+    method: str,
+    route: str,
+    status: int,
+    duration_ms: float,
+    cold_start: bool,
+) -> None:
+    """Write one JSON request event to stdout (Cloud Logging jsonPayload)."""
+    payload = {
+        "event": "http_request",
+        "severity": "INFO",
+        "message": f"{method} {route} {status} {duration_ms:.0f}ms",
+        "request_id": request_id,
+        "method": method,
+        "route": route,
+        "status": status,
+        "duration_ms": duration_ms,
+        "cold_start": cold_start,
+    }
+    try:
+        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    except Exception:  # noqa: BLE001 - logging must never break a request
+        logger.debug("failed to emit structured request log")
 
 
 # Error handling
@@ -191,19 +330,48 @@ app.include_router(runs.router)
 # Health and stats endpoints
 @app.get("/health", response_model=HealthResponse, tags=["health"])
 def health_check() -> HealthResponse:
-    """Health check endpoint."""
-    neo4j_connected = False
-    try:
-        repo = get_repo()
-        neo4j_connected = repo.verify_connectivity()
-    except Exception as e:
-        logger.warning(f"Neo4j health check failed: {e}")
+    """Liveness probe: cheap, never touches Neo4j.
 
+    This is what the Cloud Run startup probe and the container HEALTHCHECK hit.
+    It must answer even while the database is unreachable or the workflow runner
+    is still initialising, or a healthy revision would be kept out of rotation.
+    The cached ``neo4j_connected`` reflects the last background/``/ready``
+    check; use ``/ready`` for the authoritative, on-demand answer.
+    """
+    state = _runtime_snapshot()
     return HealthResponse(
         status="ok",
         version=__version__,
-        neo4j_connected=neo4j_connected,
+        neo4j_connected=bool(state.get("neo4j_connected", False)),
     )
+
+
+@app.get("/ready", tags=["health"])
+def readiness_check():
+    """Deep readiness: verifies Neo4j connectivity on demand.
+
+    Returns 503 when the database cannot be reached, so a deploy/load-balancer
+    probe can wait for a real backend. This is deliberately separate from
+    ``/health`` so slow database startup cannot delay serving.
+    """
+    neo4j_connected = False
+    try:
+        repo = get_repo()
+        neo4j_connected = bool(repo.verify_connectivity())
+    except Exception as e:  # noqa: BLE001 - reported as not-ready, not a crash
+        logger.warning(f"Neo4j readiness check failed: {e}")
+
+    state = _runtime_snapshot()
+    payload = {
+        "status": "ready" if neo4j_connected else "not_ready",
+        "version": __version__,
+        "neo4j_connected": neo4j_connected,
+        "workflow_runner_ready": bool(state.get("workflow_runner_ready", False)),
+    }
+    _set_runtime_state(neo4j_connected=neo4j_connected)
+    if not neo4j_connected:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.get("/api/stats", response_model=StatsResponse, tags=["stats"])
