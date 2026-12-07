@@ -919,8 +919,19 @@ class GcsObjectStore:
 class CloudRunJobClient:
     """Minimal Run Admin v2 client (``:run`` + executions get)."""
 
-    def __init__(self, config: SandboxConfig) -> None:
+    def __init__(self, config: SandboxConfig, *, http_client: Any | None = None) -> None:
         self._config = config
+        #: Optional injected httpx-compatible client. Tests pass one backed by
+        #: ``httpx.MockTransport`` so the real request/response parsing runs
+        #: against recorded Cloud Run Admin v2 shapes without a network call.
+        self._http_client = http_client
+
+    def _http(self) -> Any:
+        if self._http_client is not None:
+            return self._http_client
+        import httpx
+
+        return httpx
 
     def _base_url(self) -> str:
         return f"https://{self._config.region}-run.googleapis.com/v2"
@@ -943,8 +954,6 @@ class CloudRunJobClient:
         env: dict[str, str],
         timeout: int | None = None,
     ) -> str:
-        import httpx
-
         overrides: dict[str, Any] = {
             "containerOverrides": [
                 {
@@ -959,7 +968,7 @@ class CloudRunJobClient:
         if timeout:
             overrides["timeout"] = f"{int(timeout)}s"
         body = {"overrides": overrides}
-        response = httpx.post(
+        response = self._http().post(
             f"{self._base_url()}/{job_resource_name}:run",
             headers={"Authorization": f"Bearer {self._token()}"},
             json=body,
@@ -969,9 +978,7 @@ class CloudRunJobClient:
         return response.json()["name"]
 
     def get_execution(self, execution_name: str) -> dict:
-        import httpx
-
-        response = httpx.get(
+        response = self._http().get(
             f"{self._base_url()}/{execution_name}",
             headers={"Authorization": f"Bearer {self._token()}"},
             timeout=30.0,

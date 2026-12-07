@@ -62,6 +62,16 @@ export default function WorkflowDetailPage() {
     },
   });
 
+  const retryStepMutation = useMutation({
+    mutationFn: () => api.retryStep(runId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['workflow', runId] });
+    },
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: ['workflow', runId] });
+    },
+  });
+
   if (isLoading) {
     return <div className="text-center py-12 text-gray-500">Loading workflow...</div>;
   }
@@ -120,10 +130,17 @@ export default function WorkflowDetailPage() {
         >
           {workflow.status}
         </span>
-        {workflow.status === 'running' && workflow.step_started_at ? (
+        {workflow.status === 'running' ? (
           <span className="text-xs text-blue-600">
-            {workflow.current_step || 'working'} for{' '}
-            {elapsedSince(workflow.step_started_at)}
+            {workflow.dispatch_result === 'dispatched' &&
+            !workflow.worker_started_at &&
+            workflow.dispatched_at
+              ? `starting worker (${elapsedSince(workflow.dispatched_at)})`
+              : workflow.step_started_at
+              ? `${workflow.current_step || 'working'} for ${elapsedSince(
+                  workflow.step_started_at,
+                )}`
+              : 'starting'}
           </span>
         ) : null}
       </div>
@@ -140,6 +157,38 @@ export default function WorkflowDetailPage() {
       {retryMutation.isError && (
         <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
           Evaluation retry not started: {(retryMutation.error as Error).message}.
+        </div>
+      )}
+
+      {retryStepMutation.isError && (
+        <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
+          Step retry not started: {(retryStepMutation.error as Error).message}.
+        </div>
+      )}
+
+      {/* A dispatch/worker failure is recoverable: retry the same step from
+          the saved decision without re-asking the gate. */}
+      {workflow.status === 'failed' && workflow.retryable && (
+        <div className="mt-6 p-4 bg-amber-50 border border-amber-200 rounded-lg">
+          <h3 className="text-sm font-semibold text-amber-800 mb-1">
+            This step can be retried
+          </h3>
+          <p className="text-sm text-amber-700 mb-3">
+            {workflow.failure_kind === 'worker_lost'
+              ? 'The worker stopped before it finished.'
+              : 'The dispatched worker did not start in time.'}{' '}
+            Your decision is still saved, so retrying runs{' '}
+            {workflow.current_step || 'the same step'} again without asking you
+            to decide the gate again.
+          </p>
+          <button
+            type="button"
+            onClick={() => retryStepMutation.mutate()}
+            disabled={retryStepMutation.isPending}
+            className="px-4 py-2 rounded-lg bg-amber-600 text-white text-sm font-medium hover:bg-amber-700 disabled:opacity-50"
+          >
+            {retryStepMutation.isPending ? 'Retrying...' : 'Retry step'}
+          </button>
         </div>
       )}
 

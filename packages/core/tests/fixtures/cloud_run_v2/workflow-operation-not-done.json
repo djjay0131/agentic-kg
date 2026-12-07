@@ -1,0 +1,7 @@
+{
+  "name": "projects/vt-gcp-00042/locations/us-central1/operations/cf13df57-4c8e-40c4-85ef-e4bb0473d670",
+  "metadata": {
+    "@type": "type.googleapis.com/google.cloud.run.v2.Job",
+    "name": "projects/vt-gcp-00042/locations/us-central1/jobs/agentic-kg-ingest-staging"
+  }
+}
