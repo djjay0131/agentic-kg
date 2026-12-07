@@ -2,6 +2,42 @@
 
 <p><strong>Applies to:</strong> the staging stack in GCP project <code class="language-plaintext highlighter-rouge">vt-gcp-00042</code>.</p>
 
+<h2 id="approval-environments">Approval environments</h2>
+
+<p>Routine staging deploys and privileged infra/secret changes use different
+GitHub environments (ADR-0015):</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Operation</th>
+      <th>GitHub environment</th>
+      <th>Required reviewer</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">deploy-master.yml</code> (deploy + post-deploy UI tests), <code class="language-plaintext highlighter-rouge">deploy-branch.yml</code>, <code class="language-plaintext highlighter-rouge">nightly-run.yml</code>, <code class="language-plaintext highlighter-rouge">gcp-diagnose.yml</code>, <code class="language-plaintext highlighter-rouge">ui-tests.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">staging</code></td>
+      <td>no</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">terraform.yml</code> <strong>apply</strong>, <code class="language-plaintext highlighter-rouge">roll-vendor-keys.yml</code>, <code class="language-plaintext highlighter-rouge">rotate-api-key.yml</code>, <code class="language-plaintext highlighter-rouge">rotate-neo4j-password.yml</code>, <code class="language-plaintext highlighter-rouge">rotate-experiment-broker-token.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">staging-infra</code></td>
+      <td>yes</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">deploy-tag.yml</code></td>
+      <td><code class="language-plaintext highlighter-rouge">production</code></td>
+      <td>yes</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>A routine staging deploy therefore proceeds once CI is green; an infrastructure
+apply or credential rotation waits for the owner. Full matrix and owner setup:
+<a href="deploy-approvals.html">Deploy approvals (who approves what)</a>.</p>
+
 <h2 id="the-rule">The rule</h2>
 
 <p><strong>GitHub Actions <code class="language-plaintext highlighter-rouge">.github/workflows/deploy-master.yml</code> is the only automatic

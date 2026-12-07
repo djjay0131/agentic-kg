@@ -60,8 +60,10 @@ value as “no key” and sends no <code class="language-plaintext highlighter-r
 <h2 id="preconditions">Preconditions</h2>
 
 <ul>
-  <li>The GitHub environment <code class="language-plaintext highlighter-rouge">staging</code> has <code class="language-plaintext highlighter-rouge">GCP_WORKLOAD_IDENTITY_PROVIDER</code> and
-<code class="language-plaintext highlighter-rouge">GCP_SERVICE_ACCOUNT</code> set, exactly as <code class="language-plaintext highlighter-rouge">deploy-master.yml</code> uses them.</li>
+  <li>The privileged roll workflow runs in the <code class="language-plaintext highlighter-rouge">staging-infra</code> GitHub environment
+(required reviewer). The <code class="language-plaintext highlighter-rouge">GCP_WORKLOAD_IDENTITY_PROVIDER</code> and
+<code class="language-plaintext highlighter-rouge">GCP_SERVICE_ACCOUNT</code> secrets are repository-scoped, so no environment copy
+is needed; WIF is bound to the repository, not the environment name.</li>
   <li>The Terraform changes that create the container, the seed version, the Job
 env and the <code class="language-plaintext highlighter-rouge">gh-ci-vendor-keys-staging</code> reader have been applied (dispatch
 the <code class="language-plaintext highlighter-rouge">Terraform</code> workflow; applying is the owner’s approval).</li>
