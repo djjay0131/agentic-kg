@@ -3,9 +3,7 @@
 import logging
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-
-from agentic_kg.extraction.pipeline import PaperProcessingPipeline, PipelineConfig, get_pipeline
+from fastapi import APIRouter, HTTPException, Request
 
 from agentic_kg_api.schemas import (
     BatchExtractRequest,
@@ -14,6 +12,18 @@ from agentic_kg_api.schemas import (
     ExtractRequest,
     ExtractResponse,
 )
+
+
+# The extraction pipeline (and the heavy imports below it: llm_client,
+# data_acquisition, the async Neo4j driver) is imported lazily so a cold API
+# instance can serve read traffic before /api/extract is used. The wrapper keeps
+# the historical ``agentic_kg_api.routers.extract.get_pipeline`` patch point for
+# tests.
+def get_pipeline(*args, **kwargs):
+    from agentic_kg.extraction.pipeline import get_pipeline as _get_pipeline
+
+    return _get_pipeline(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/extract", tags=["extraction"])
