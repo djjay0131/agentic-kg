@@ -23,5 +23,6 @@ that change its behavior.
 - [Enable real experiments on staging](enable-real-experiments-runbook.html)
 - [Research agents on the canonical graph](agents-canonical-runbook.html)
 - [Deploy paths (automatic vs manual)](deploy-runbook.html)
+- [Deploy approvals (who approves what)](deploy-approvals.html)
 - [Nightly pipeline notifications](nightly-runbook.html)
 - [Adding a tester (staging Google sign-in)](adding-a-tester.html)
