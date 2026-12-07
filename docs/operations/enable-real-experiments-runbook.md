@@ -33,15 +33,20 @@ not forced. The design and the network path are in
 
    ```hcl
    experiment_tier1_enabled = true
-   # optional, after the Tier 2 bucket exists:
-   # experiment_tier2_enabled = true
-   # experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"
-   # experiment_job_timeout     = 1200   # Tier 2 needs >= experiment_tier2_timeout_seconds
+   # Tier 2 (also set these, or the Tier 2 probe reports skipped):
+   experiment_tier2_enabled = true
+   experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"
+   experiment_job_timeout     = 1200   # Tier 2 needs >= experiment_tier2_timeout_seconds
    ```
 
+   `experiment_datasets_bucket` is what creates the curated-datasets bucket and
+   its prefix-scoped read grant; with only the flag set and no bucket (and no
+   `EXPERIMENT_DATASETS_DIR` on the worker) the Tier 2 probe reports `skipped`.
+
    Run the reviewed Terraform apply. The plan must show **add/change only,
-   0 destroy**; the broker, its identity, its grants and the DNS zone are new
-   resources. Staging stays on Tier 0 until the checks below pass.
+   0 destroy**; the broker, its identity, its grants, the DNS zone and the
+   datasets bucket are new resources. Staging stays on Tier 0 until the checks
+   below pass.
 
 2. **Run the rotation workflow** so a real signing key exists. The broker
    refuses the public placeholder seed, so Tier 1 is unavailable until this
@@ -57,14 +62,25 @@ not forced. The design and the network path are in
    versions older than the previous.
 
 3. **Run `sandbox-check` and read both tier probe verdicts.** It runs in the
-   same ingest Job, service account and network a real workflow step uses:
+   same ingest Job, service account and network a real workflow step uses.
+   `deploy-master.yml` is push-triggered (it has no `workflow_dispatch`), so a
+   normal push to master runs the check; re-run it directly in the ingest Job on
+   demand:
 
    ```bash
-   gh workflow run deploy-master.yml      # the deploy runs sandbox-check
-   # or re-run the check in the ingest Job and read its one-line verdict:
-   #   "tier1": {"ok": true, "category": "ok", ...}
-   #   "tier2": {"ok": true, "category": "ok", ...}
+   gcloud run jobs execute agentic-kg-ingest-staging \
+     --region us-central1 --project vt-gcp-00042 --wait \
+     --args=sandbox-check,--backend=cloudrun_job,--bucket=vt-gcp-00042-agentic-kg-experiments,--prefix=staging,--job=agentic-kg-experiment-staging,--project=vt-gcp-00042,--region=us-central1
+   # the execution logs end with one line:
+   #   SANDBOX_CHECK_VERDICT {"ok": true, ..., "tiers": {
+   #     "tier1": {"ok": true, "category": "ok", ...},
+   #     "tier2": {"ok": true, "category": "ok", ...}}}
    ```
+
+   A merge to master that touches `packages/**` triggers `deploy-master` (and
+   therefore `sandbox-check`). If that deploy runs before the apply and rotation
+   are done, it reports Tier 1/2 as `skipped`, which is expected; re-run the
+   check after the apply and rotation to see `ok`.
 
    - Tier 1 `ok` means the broker answered a chat call and an embedding call and
      **rejected an over-cap call with 429**.
