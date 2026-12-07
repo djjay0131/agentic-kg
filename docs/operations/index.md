@@ -24,5 +24,6 @@ that change its behavior.
 - [Research agents on the canonical graph](agents-canonical-runbook.html)
 - [Deploy paths (automatic vs manual)](deploy-runbook.html)
 - [API latency & health dashboard](observability.html)
+- [Deploy approvals (who approves what)](deploy-approvals.html)
 - [Nightly pipeline notifications](nightly-runbook.html)
 - [Adding a tester (staging Google sign-in)](adding-a-tester.html)
