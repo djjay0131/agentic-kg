@@ -24,8 +24,10 @@ agent session or CI job applies on its own.</p>
 Cloud Run).</li>
   <li>The <code class="language-plaintext highlighter-rouge">job</code> image has been rebuilt since the last core change (the rotation
 job runs <code class="language-plaintext highlighter-rouge">python -m agentic_kg.rotate_password</code> from that image).</li>
-  <li>The GitHub environment <code class="language-plaintext highlighter-rouge">staging</code> has <code class="language-plaintext highlighter-rouge">GCP_WORKLOAD_IDENTITY_PROVIDER</code> and
-<code class="language-plaintext highlighter-rouge">GCP_SERVICE_ACCOUNT</code> set, exactly as <code class="language-plaintext highlighter-rouge">deploy-master.yml</code> uses them.</li>
+  <li>The privileged rotation workflow runs in the <code class="language-plaintext highlighter-rouge">staging-infra</code> GitHub
+environment (required reviewer). The <code class="language-plaintext highlighter-rouge">GCP_WORKLOAD_IDENTITY_PROVIDER</code> and
+<code class="language-plaintext highlighter-rouge">GCP_SERVICE_ACCOUNT</code> secrets are repository-scoped, so no environment copy
+is needed; WIF is bound to the repository, not the environment name.</li>
   <li><strong>Do not</strong> run these commands from an agent session or CI.</li>
 </ul>
 
