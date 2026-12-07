@@ -6,8 +6,19 @@ neo4j_machine_type = "e2-medium"
 neo4j_disk_size    = 20
 api_memory         = "1Gi"
 api_cpu            = "1"
-api_min_instances  = 0
-api_max_instances  = 5
+# Keep one instance warm. Scale-to-zero made the first visit after idle pay the
+# full container start + FastAPI lifespan (Neo4j connect, reconcile_stale_runs),
+# measured at 15-25 s of "Loading..." on staging. One always-on instance trades
+# a small monthly cost for no cold start on the first request. See the cost
+# estimate in PR "perf: warm staging instances..." and docs/operations/
+# observability.md. cpu_idle keeps the idle instance on the cheaper throttled
+# rate; it still serves every request with full CPU.
+api_min_instances = 1
+api_max_instances = 5
+# The UI is the first thing a browser hits; warm it too so the shell does not
+# have to start a Next.js container before the API is even called.
+ui_min_instances = 1
+ui_max_instances = 3
 
 # Ingest job
 ingest_job_memory  = "2Gi"
