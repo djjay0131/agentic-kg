@@ -4,15 +4,22 @@ Routine staging deploys must not wait on a human, while infrastructure and
 secret changes stay gated. ``staging`` is the un-gated (or auto-deploy)
 environment; ``staging-infra`` is the one with a required reviewer.
 
-Parses the workflow YAML on disk (no network, no Docker) and pins:
+Parses the workflow YAML on disk (no network, no Docker) and pins the complete
+environment mapping for **every** workflow file present:
 
-- exactly the privileged workflows run in ``staging-infra``: the Terraform
-  ``apply`` job and the three key/credential rotation workflows
+- the privileged workflows run in ``staging-infra``: the Terraform ``apply``
+  job and the key/credential rotation workflows
 - no other workflow runs in ``staging-infra``
 - routine staging workflows stay on ``staging`` and the release deploy stays
   on ``production``
 - the Terraform dispatch ``environment`` input remains the *Terraform target*
   (state prefix + tfvars), not the GitHub approval environment
+
+Any workflow, or job within a workflow, that declares an ``environment:`` not
+in ``_EXPECTED_ENVIRONMENTS`` fails :func:`test_every_workflow_environment_is_mapped`.
+A newly added workflow that writes secrets, changes IAM or applies
+infrastructure therefore cannot slip in un-gated without a deliberate edit to
+this mapping.
 """
 
 from __future__ import annotations
@@ -24,11 +31,32 @@ import yaml
 
 _WORKFLOWS_DIR = Path(__file__).resolve().parents[3] / ".github" / "workflows"
 
+# The complete, pinned mapping: workflow filename -> {job name: environment}.
+# ``${{ inputs.environment }}`` is the dynamic manual-deploy target
+# (``staging`` or ``dev``), not a privileged environment.
+_EXPECTED_ENVIRONMENTS: dict[str, dict[str, str]] = {
+    "deploy-branch.yml": {"deploy": "${{ inputs.environment }}"},
+    "deploy-master.yml": {
+        "deploy-staging": "staging",
+        "post-deploy-ui-tests": "staging",
+    },
+    "deploy-tag.yml": {"deploy-production": "production"},
+    "gcp-diagnose.yml": {"diagnose": "staging"},
+    "nightly-run.yml": {"run": "staging"},
+    "roll-vendor-keys.yml": {"roll": "staging-infra"},
+    "rotate-api-key.yml": {"rotate": "staging-infra"},
+    "rotate-experiment-broker-token.yml": {"rotate": "staging-infra"},
+    "rotate-neo4j-password.yml": {"rotate": "staging-infra"},
+    "terraform.yml": {"apply": "staging-infra"},
+    "ui-tests.yml": {"ui-tests": "staging"},
+}
+
 _PRIVILEGED = {
     "terraform.yml": ("apply",),
     "roll-vendor-keys.yml": ("roll",),
     "rotate-api-key.yml": ("rotate",),
     "rotate-neo4j-password.yml": ("rotate",),
+    "rotate-experiment-broker-token.yml": ("rotate",),
 }
 
 
@@ -37,7 +65,9 @@ def _load(name: str) -> dict:
 
 
 def _all_workflows() -> list[Path]:
-    return sorted(_WORKFLOWS_DIR.glob("*.yml"))
+    return sorted(
+        {*_WORKFLOWS_DIR.glob("*.yml"), *_WORKFLOWS_DIR.glob("*.yaml")}
+    )
 
 
 def _triggers(workflow: dict) -> dict:
@@ -58,6 +88,20 @@ def _job_environments(workflow: dict) -> dict[str, str | None]:
     }
 
 
+def _declared_environments() -> dict[str, dict[str, str]]:
+    """Every workflow file present -> {job: environment} for declared envs."""
+    declared: dict[str, dict[str, str]] = {}
+    for path in _all_workflows():
+        jobs = {
+            name: value
+            for name, value in _job_environments(_load(path.name)).items()
+            if value is not None
+        }
+        if jobs:
+            declared[path.name] = jobs
+    return declared
+
+
 def _jobs_using(environment: str) -> dict[str, list[str]]:
     """Map workflow filename -> job names that declare ``environment``."""
     users: dict[str, list[str]] = {}
@@ -72,6 +116,17 @@ def _jobs_using(environment: str) -> dict[str, list[str]]:
     return users
 
 
+def test_every_workflow_environment_is_mapped() -> None:
+    """Pin the environment of every workflow file present.
+
+    This is the guardrail: a *new* workflow (or a new job) that declares an
+    ``environment:`` absent from ``_EXPECTED_ENVIRONMENTS`` fails here, so a
+    workflow that writes secrets, changes IAM or applies infrastructure cannot
+    land un-gated by accident.
+    """
+    assert _declared_environments() == _EXPECTED_ENVIRONMENTS
+
+
 @pytest.mark.parametrize(
     ("workflow_name", "job_name"),
     [(name, job) for name, jobs in _PRIVILEGED.items() for job in jobs],
@@ -84,9 +139,7 @@ def test_privileged_job_runs_in_staging_infra(
 
 
 def test_only_privileged_workflows_use_staging_infra() -> None:
-    expected = {
-        name: list(jobs) for name, jobs in _PRIVILEGED.items()
-    }
+    expected = {name: list(jobs) for name, jobs in _PRIVILEGED.items()}
     assert _jobs_using("staging-infra") == expected
 
 
@@ -113,8 +166,12 @@ def test_routine_staging_workflows_stay_on_staging() -> None:
     assert _environment_name(_load("deploy-master.yml")["jobs"]["deploy-staging"]) == (
         "staging"
     )
+    assert _environment_name(
+        _load("deploy-master.yml")["jobs"]["post-deploy-ui-tests"]
+    ) == "staging"
     assert _environment_name(_load("nightly-run.yml")["jobs"]["run"]) == "staging"
     assert _environment_name(_load("gcp-diagnose.yml")["jobs"]["diagnose"]) == "staging"
+    assert _environment_name(_load("ui-tests.yml")["jobs"]["ui-tests"]) == "staging"
 
 
 def test_deploy_branch_stays_on_the_selected_environment() -> None:

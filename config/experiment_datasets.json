@@ -1,0 +1,46 @@
+{
+  "manifest_version": "1",
+  "description": "Curated, read-only datasets a Tier 2 experiment may request. Tiny fixtures are bundled in the experiment image; larger subsets are downloaded from the read-only datasets bucket/prefix. Every entry records its task, version, licence and source so the review gate can judge provenance.",
+  "datasets": {
+    "factoid_qa_tiny": {
+      "task": "factoid_qa",
+      "version": "v1",
+      "licence": "CC0-1.0",
+      "source": "repo fixture: hand-curated factual questions (not copyrightable facts); compilation released CC0",
+      "file": "factoid_qa_tiny.jsonl",
+      "format": "jsonl",
+      "sha256": "ebeb98355b3ee8e98ff7b9035399ff45d8828d8bea6fee0a5eec9f0bd6592c7a",
+      "bundled": true
+    },
+    "kg_link_prediction_tiny": {
+      "task": "kg_link_prediction",
+      "version": "v1",
+      "licence": "CC0-1.0",
+      "source": "repo fixture: hand-curated public factual triples; compilation released CC0",
+      "file": "kg_link_prediction_tiny.jsonl",
+      "format": "jsonl",
+      "sha256": "3ae0f5597694789c711821698aea14a122fc64eb300e611a947bd98e53cd887d",
+      "bundled": true
+    },
+    "squad2_dev_subset": {
+      "task": "factoid_qa",
+      "version": "v2.0-dev-500",
+      "licence": "CC BY-SA 4.0",
+      "source": "SQuAD 2.0 dev set, first 500 items (https://rajpurkar.github.io/SQuAD-explorer/)",
+      "file": "squad2_dev_subset.jsonl",
+      "format": "jsonl",
+      "sha256": null,
+      "bundled": false
+    },
+    "wn18rr_subset": {
+      "task": "kg_link_prediction",
+      "version": "v1-test-500",
+      "licence": "CC BY 4.0",
+      "source": "WN18RR test split, first 500 triples (https://github.com/TimDettmers/ConvE)",
+      "file": "wn18rr_subset.jsonl",
+      "format": "jsonl",
+      "sha256": null,
+      "bundled": false
+    }
+  }
+}

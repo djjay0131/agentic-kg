@@ -27,6 +27,15 @@ RUN groupadd --gid 10001 experiment \
 
 WORKDIR /app
 COPY packages/core/src/agentic_kg/agents/experiment_runner.py /app/experiment_runner.py
+# The writer side of the output contract: a generated script may call
+# ``from experiment_io import report``. PYTHONPATH puts /app on the path for a
+# script executed from any working directory.
+COPY packages/core/src/agentic_kg/agents/experiment_io.py /app/experiment_io.py
+# The curated dataset manifest and the tiny bundled fixtures a Tier 2 script may
+# load. Larger subsets are served read-only from the datasets bucket (ADR-0014).
+COPY config/experiment_datasets.json /app/experiment_datasets.json
+COPY config/datasets /app/datasets
+ENV PYTHONPATH=/app
 RUN chown -R experiment:experiment /app
 
 USER experiment

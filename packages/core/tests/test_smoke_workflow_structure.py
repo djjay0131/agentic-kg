@@ -81,12 +81,13 @@ class TestWorkflowIdentity:
         # 06:17 UTC daily — off-peak deterministic minute per spec.
         assert schedule[0]["cron"] == "17 6 * * *"
 
-    def test_timeout_at_most_30_minutes(self, workflow):
-        # AC-1, amended 2026-09-10 (was 15). A successful ingest measures
-        # ~14m plus ~1m setup, so the old cap cancelled passing runs seconds
-        # before the assert step and made the documented retry unreachable.
-        # See the spec's "Timeout budget amendment" section.
-        assert _smoke_job(workflow)["timeout-minutes"] <= 30
+    def test_timeout_at_most_45_minutes(self, workflow):
+        # AC-1, amended 2026-11-28 (was 30; originally 15). The live path now
+        # measures ~29-30m, and two 2026-11-28 runs finished ingestion at
+        # 29m59s but were cancelled seconds before the assert. The cap is a
+        # wall-clock budget, not a coverage or spend threshold; --limit still
+        # bounds the LLM calls. See the spec's timeout-budget amendments.
+        assert _smoke_job(workflow)["timeout-minutes"] <= 45
 
 
 # =============================================================================
@@ -289,8 +290,8 @@ class TestEnvBlock:
             "NEO4J_USERNAME",
             "NEO4J_PASSWORD",
             "NEO4J_DATABASE",
-            # SM-6: the throughput lever, CI-only
-            "OPENAI_EXTRACTION_MODEL",
+            # SM-6: the throughput lever, CI-only (one model surface)
+            "LLM_MODEL",
             "OPENAI_TPM",
         }
 
@@ -322,10 +323,10 @@ class TestEnvBlock:
     def test_sm7_throttle_budget_at_real_ceiling(self, workflow):
         """AC-6: CI sets OPENAI_TPM to this org's REAL ceiling (30000) so the
         throttle paces the concurrent extractors under it — the throttle, not a
-        model flip, is the mechanism (gpt-4o has no higher tier on this org).
-        Production default stays gpt-4-turbo; the model override is CI-only."""
+        model flip, is the mechanism. LLM_MODEL is the one model surface; the
+        CI value is explicit rather than a production default."""
         env = _smoke_job(workflow)["env"]
-        assert env["OPENAI_EXTRACTION_MODEL"] == "gpt-4o"
+        assert env["LLM_MODEL"] == "gpt-6-luna"
         # YAML may parse the quoted value as str or int; normalize to str.
         assert str(env["OPENAI_TPM"]) == "30000"
 

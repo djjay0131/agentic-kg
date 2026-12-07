@@ -246,6 +246,89 @@ variable "canonical_namespace" {
   default     = "staging"
 }
 
+# LLM configuration surface (single source of truth) ---------------------------
+# Every runtime model id comes from these three values. They are set on the API
+# service and every LLM-calling Job, so a retired model is a Terraform change,
+# not a code change. See packages/core/src/agentic_kg/llm_config.py.
+variable "llm_provider" {
+  description = "LLM provider: openai or anthropic"
+  type        = string
+  default     = "openai"
+
+  validation {
+    condition     = contains(["openai", "anthropic"], var.llm_provider)
+    error_message = "llm_provider must be openai or anthropic."
+  }
+}
+
+variable "llm_model" {
+  description = <<-EOT
+    Chat/extraction model for llm_provider. Current generally-available
+    defaults: gpt-6.2-sol (OpenAI) and claude-sonnet-5-5 (Anthropic). Check the
+    provider's model/deprecation page before changing.
+  EOT
+  type        = string
+  default     = "gpt-6.2-sol"
+
+  validation {
+    condition     = length(trimspace(var.llm_model)) > 0
+    error_message = "llm_model must not be empty."
+  }
+}
+
+variable "llm_reasoning_effort" {
+  description = <<-EOT
+    Reasoning effort sent to OpenAI reasoning models on Chat Completions
+    (LLM_REASONING_EFFORT). Current GPT-6.2 models default to "medium" and
+    reject "none"; "low" trades some quality for latency/cost. This is set
+    with llm_model so the request shape is explicit. It is ignored by
+    Anthropic, whose thinking budget is not controlled here.
+  EOT
+  type        = string
+  default     = "medium"
+
+  validation {
+    condition = contains(
+      ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      var.llm_reasoning_effort,
+    )
+    error_message = "llm_reasoning_effort must be a documented OpenAI reasoning effort."
+  }
+}
+
+variable "llm_max_output_tokens" {
+  description = <<-EOT
+    Completion budget (LLM_MAX_OUTPUT_TOKENS) for every chat call. Reasoning
+    tokens count against this same ceiling, so an output-sized value truncates
+    a reasoning call. The default leaves room for reasoning plus a normal
+    structured response; ranking is batched so no single response needs the
+    model's full output window. Keep this at or below the configured model's
+    documented maximum completion tokens.
+  EOT
+  type        = number
+  default     = 16384
+
+  validation {
+    condition     = var.llm_max_output_tokens > 0 && var.llm_max_output_tokens <= 32768
+    error_message = "llm_max_output_tokens must be between 1 and 32768."
+  }
+}
+
+variable "embedding_model" {
+  description = <<-EOT
+    OpenAI embedding model. The default (text-embedding-3-small) is 1536
+    dimensions and matches the existing vector index. Changing to a model with
+    a different dimension requires re-indexing; do not do that implicitly.
+  EOT
+  type        = string
+  default     = "text-embedding-3-small"
+
+  validation {
+    condition     = length(trimspace(var.embedding_model)) > 0
+    error_message = "embedding_model must not be empty."
+  }
+}
+
 variable "ingest_ledger_dir" {
   description = <<-EOT
     Directory the KGIS ledger/evidence writes to. The default
@@ -327,6 +410,144 @@ variable "experiment_job_timeout" {
   description = "Maximum runtime in seconds for one experiment Cloud Run Job execution"
   type        = number
   default     = 300
+}
+
+variable "experiment_tier1_enabled" {
+  description = "Create and wire the internal experiment broker (Tier 1). Default false; flipping it is the single reviewed apply that enables real-model experiments."
+  type        = bool
+  default     = false
+}
+
+variable "experiment_tier2_enabled" {
+  description = "Also expose curated read-only datasets (Tier 2). Requires experiment_tier1_enabled. Default false."
+  type        = bool
+  default     = false
+}
+
+variable "experiment_broker_min_instances" {
+  description = "Minimum broker Cloud Run instances (0 scales to zero between runs)."
+  type        = number
+  default     = 0
+}
+
+variable "experiment_broker_max_instances" {
+  description = "Maximum broker Cloud Run instances. The durable ledger keeps caps correct across instances."
+  type        = number
+  default     = 3
+}
+
+variable "experiment_broker_memory" {
+  description = "Memory limit for the broker service."
+  type        = string
+  default     = "512Mi"
+}
+
+variable "experiment_broker_cpu" {
+  description = "CPU limit for the broker service."
+  type        = string
+  default     = "1"
+}
+
+# Experiment tiers (ADR-0014) ---------------------------------------------------
+# Tier 0 stays the default. Tier 1 needs the broker token secret plus a network
+# path; Tier 2 also needs the curated datasets bucket. Every value is empty/false
+# by default, so an environment that has not opted in creates nothing and the
+# evaluation degrades to Tier 0.
+
+variable "experiment_broker_url" {
+  description = "Internal broker base URL the worker mints against and the sandbox calls. Empty disables Tier 1."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_audience" {
+  description = "Audience of the experiment identity token the sandbox presents to the broker."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_cidr" {
+  description = "CIDR of the broker's internal endpoint. The experiment VPC gets a TCP/443 egress allow to this range only. Empty creates no rule."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_allowed_models" {
+  description = "Comma-separated broker model allow-list. Empty uses the code default."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_allowed_callers" {
+  description = "Comma-separated service-account emails allowed to call the broker. Empty means the broker accepts any verified caller (not recommended in prod)."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_broker_token_secret_id" {
+  description = "Secret Manager secret id for the broker run-token signing key. The API/worker read it; the sandbox never does."
+  type        = string
+  default     = "EXPERIMENT_BROKER_TOKEN_SECRET"
+}
+
+variable "experiment_broker_token_ttl_seconds" {
+  description = "Lifetime of a minted run token, in seconds."
+  type        = number
+  default     = 1800
+}
+
+variable "experiment_cap_max_requests" {
+  description = "Default per-run brokered request cap (the human may lower it at the gate)."
+  type        = number
+  default     = 40
+}
+
+variable "experiment_cap_max_input_tokens" {
+  description = "Default per-run input-token cap."
+  type        = number
+  default     = 60000
+}
+
+variable "experiment_cap_max_output_tokens" {
+  description = "Default per-run output-token cap."
+  type        = number
+  default     = 20000
+}
+
+variable "experiment_cap_max_usd" {
+  description = "Default per-run USD cap (the human may edit the approved budget)."
+  type        = number
+  default     = 0.5
+}
+
+variable "experiment_cap_wall_clock_seconds" {
+  description = "Default per-run wall-clock cap."
+  type        = number
+  default     = 900
+}
+
+variable "experiment_tier2_timeout_seconds" {
+  description = "Per-tier wall budget for a Tier 2 experiment (the Job timeout must be at least this)."
+  type        = number
+  default     = 1200
+}
+
+variable "experiment_tier2_memory" {
+  description = "Per-tier memory limit for a Tier 2 experiment."
+  type        = string
+  default     = "4Gi"
+}
+
+variable "experiment_datasets_bucket" {
+  description = "Read-only curated datasets bucket. Empty disables Tier 2 dataset downloads (bundled fixtures still work)."
+  type        = string
+  default     = ""
+}
+
+variable "experiment_datasets_prefix" {
+  description = "Object prefix under the datasets bucket the experiment SA may read."
+  type        = string
+  default     = "datasets"
 }
 
 # =============================================================================

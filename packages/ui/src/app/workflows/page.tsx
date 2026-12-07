@@ -9,10 +9,11 @@ import { useState } from 'react';
 export default function WorkflowsPage() {
   const queryClient = useQueryClient();
   const [domain, setDomain] = useState('');
+  const [showTagged, setShowTagged] = useState(false);
 
   const { data: workflows, isLoading } = useQuery({
-    queryKey: ['workflows'],
-    queryFn: () => api.listWorkflows(),
+    queryKey: ['workflows', showTagged],
+    queryFn: () => api.listWorkflows({ include_tagged: showTagged }),
     refetchInterval: 5000,
   });
 
@@ -26,12 +27,25 @@ export default function WorkflowsPage() {
     },
   });
 
+  const elapsed = (start: string | undefined) => {
+    if (!start) return '';
+    const seconds = Math.max(
+      0,
+      Math.floor((Date.now() - new Date(start).getTime()) / 1000),
+    );
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}m ${seconds % 60}s`;
+  };
+
   const statusColor = (status: string) => {
     switch (status) {
       case 'completed': return 'bg-green-100 text-green-700';
       case 'running': return 'bg-blue-100 text-blue-700';
+      case 'waiting_checkpoint': return 'bg-yellow-100 text-yellow-700';
       case 'awaiting_human': return 'bg-yellow-100 text-yellow-700';
       case 'failed': return 'bg-red-100 text-red-700';
+      case 'rejected': return 'bg-amber-100 text-amber-700';
       case 'cancelled': return 'bg-gray-100 text-gray-600';
       default: return 'bg-gray-100 text-gray-600';
     }
@@ -49,6 +63,14 @@ export default function WorkflowsPage() {
             placeholder="Domain filter (optional)"
             className="border rounded-lg px-3 py-2 text-sm w-48"
           />
+          <label className="flex items-center gap-2 text-sm text-gray-600">
+            <input
+              type="checkbox"
+              checked={showTagged}
+              onChange={(e) => setShowTagged(e.target.checked)}
+            />
+            Show test runs
+          </label>
           <button
             onClick={() => startMutation.mutate()}
             disabled={startMutation.isPending}
@@ -86,6 +108,11 @@ export default function WorkflowsPage() {
                   <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusColor(w.status)}`}>
                     {w.status}
                   </span>
+                  {w.tag ? (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-purple-100 text-purple-700">
+                      {w.tag}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="text-sm text-gray-600">
                   Step: <span className="font-medium">{w.current_step || 'initializing'}</span>
@@ -94,7 +121,17 @@ export default function WorkflowsPage() {
                 </div>
                 <div className="text-xs text-gray-400 mt-1">
                   Started: {new Date(w.created_at).toLocaleString()}
+                  {w.status === 'running' && w.step_started_at ? (
+                    <span className="ml-2 text-blue-600">
+                      Running {elapsed(w.step_started_at)}
+                    </span>
+                  ) : null}
                 </div>
+                {w.status === 'failed' && w.error && (
+                  <p className="text-sm text-red-600 mt-1 break-words">
+                    {w.error}
+                  </p>
+                )}
               </div>
               <Link
                 href={`/workflows/${w.run_id}`}

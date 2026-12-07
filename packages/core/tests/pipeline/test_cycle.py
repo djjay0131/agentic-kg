@@ -27,6 +27,7 @@ from agentic_kg.pipeline.cycle import (
     ResearchCycleService,
     derive_pending_gate,
     run_cycle,
+    sync_cycle_run,
 )
 
 NOW = datetime(2026, 10, 26, 3, 0, 0, tzinfo=timezone.utc)
@@ -332,7 +333,7 @@ async def test_usd_cap_stops_before_a_second_workflow():
     assert len(cycle.workflow_runs) == 1
     assert cycle.budget.est_llm_usd == 0.05
     assert cycle.budget.stopped_by_budget is True
-    assert "est_llm_usd" in (cycle.note or "")
+    assert "cap" in (cycle.note or "")
 
 
 async def test_reconcile_closes_a_cycle_whose_workflows_finished():
@@ -683,6 +684,15 @@ def _evaluation_state(*, abstained: bool) -> dict:
             "verdict": "promising",
             "feasibility_score": 0.9,
             "provenance": {"abstained": abstained, "citations": []},
+            # ADR-0014: a real Tier 1 result, so the review gate may treat the
+            # verdict as evidence rather than a simulation.
+            "experiment": {
+                "tier": 1,
+                "tier_label": "real models (brokered)",
+                "real_evidence": True,
+                "models_used": ["gpt-6.2-sol"],
+                "usage": {"requests": 2, "cost_usd": 0.01},
+            },
         },
         "evaluation_approved": False,
         "synthesis_report": None,
@@ -815,3 +825,72 @@ async def test_human_disagreement_preserves_the_free_text_reason():
     assert decision.agreed is False
     assert decision.human_decision == "reject"
     assert decision.disagreement_reason == "wrong problem for this cycle"
+
+
+def _cycle_with(run_id: str, *, status: str = "running") -> ResearchCycle:
+    return ResearchCycle(
+        cycle_id="cycle-sync",
+        namespace="canon",
+        started_at="2026-10-26T03:00:00Z",
+        status=status,
+        trigger="manual",
+        policy_version="1",
+        workflow_runs=[
+            CycleWorkflow(
+                workflow_run_id=run_id,
+                problem_id="p0",
+                state="running",
+                current_step="continuation",
+                started_at="2026-10-26T03:00:00Z",
+                updated_at="2026-10-26T03:00:00Z",
+            )
+        ],
+    )
+
+
+def test_sync_cycle_run_moves_a_running_cycle_to_the_next_gate():
+    repo = FakeCycleRepository([_cycle_with("wf-1")])
+    state = {
+        "run_id": "wf-1",
+        "status": "waiting_checkpoint",
+        "current_step": "approve_proposal",
+        "ranked_problems": [{"problem_id": "p0", "score": 0.9}],
+        "selected_problem_id": "p0",
+        "proposal": {"problem_id": "p0", "title": "t"},
+        "proposal_approved": False,
+    }
+
+    updated = sync_cycle_run("wf-1", state, repo)
+
+    assert updated == ["cycle-sync"]
+    cycle = repo.get("cycle-sync")
+    assert cycle.workflow_runs[0].state == "awaiting_gate"
+    assert cycle.workflow_runs[0].pending_gate == "approve_proposal"
+    assert cycle.status == "awaiting_gate"
+
+
+async def test_running_cycle_with_a_dead_worker_is_recovered_before_the_guard():
+    cycle = _cycle_with("wf-dead", status="running")
+    repo = FakeCycleRepository([cycle])
+    runner = FakeRunner()
+    runner.states["wf-dead"] = {
+        "run_id": "wf-dead",
+        "status": "failed",
+        "current_step": "evaluation",
+        "errors": ["background execution lease expired"],
+    }
+
+    result = await run_cycle(
+        config=CycleConfig(enabled=True, top_k=1),
+        cycles=repo,
+        runner=runner,
+        policy=_policy_all_human(),
+        now=NOW,
+        write_json=False,
+        write_neo4j=False,
+    )
+
+    assert result.skipped_reason is None
+    recovered = repo.get("cycle-sync")
+    assert recovered.status in ("failed", "partial")
+    assert recovered.workflow_runs[0].state == "failed"

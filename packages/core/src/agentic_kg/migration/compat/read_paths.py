@@ -280,7 +280,7 @@ READ_PATHS: tuple[ReadPath, ...] = (
         id="agent.synthesis.problem_context",
         surface="SynthesisAgent.run (pre-LLM read through the port)",
         source_file=f"{CORE}/agents/synthesis.py",
-        snippet="context = self.port.load_context(problem_id or proposal.problem_id)",
+        snippet="context = self.port.load_context(problem_id)",
         labels=("Problem",),
         relationships=(),
         properties=("id", "statement"),
@@ -1072,6 +1072,104 @@ READ_PATHS: tuple[ReadPath, ...] = (
         note=(
             "Deletes one thread's checkpoint node. App-namespace state, outside "
             "the canonical projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.checkpoint.list",
+        surface="DurableCheckpointSaver.list_thread_ids",
+        source_file=f"{CORE}/agents/checkpoint_store.py",
+        snippet="MATCH (c:{LABEL_AGENT_CHECKPOINT} {{ns: $ns}})",
+        labels=("Canon__AgentCheckpoint",),
+        relationships=(),
+        properties=("ns", "thread_id"),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Lists the app-namespace workflow threads so startup can close a "
+            "run a dead process left ``running`` with no resumable checkpoint. "
+            "Operational state (ADR-0004/0005), outside the canonical "
+            "projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.run.load",
+        surface="DurableCheckpointSaver.load_run",
+        source_file=f"{CORE}/agents/checkpoint_store.py",
+        snippet="MATCH (r:{LABEL_AGENT_RUN} {{ns: $ns, run_id: $run_id}})",
+        labels=("Canon__AgentRun",),
+        relationships=(),
+        properties=("ns", "run_id", "metadata"),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Reads the persisted list/detail metadata for one run so a restart "
+            "or a second Cloud Run instance can show and resume a workflow it "
+            "did not start. App-namespace workflow state (ADR-0004/0005), "
+            "outside the canonical projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.run.list",
+        surface="DurableCheckpointSaver.list_runs",
+        source_file=f"{CORE}/agents/checkpoint_store.py",
+        snippet="MATCH (r:{LABEL_AGENT_RUN} {{ns: $ns}})",
+        labels=("Canon__AgentRun",),
+        relationships=(),
+        properties=("ns", "run_id", "metadata"),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Lists every persisted run metadata row so the workflow list "
+            "survives a process restart and is shared across instances. "
+            "Operational state (ADR-0004/0005), outside the canonical "
+            "projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.checkpoint.revision",
+        surface="Neo4jCheckpointStore.thread_revision / stale-write check",
+        source_file=f"{CORE}/agents/checkpoint_store.py",
+        snippet="MATCH (c:{LABEL_AGENT_CHECKPOINT} {{uid: $uid}})",
+        also=("RETURN coalesce(c.revision, 0) AS revision LIMIT 1",),
+        labels=("Canon__AgentCheckpoint",),
+        relationships=(),
+        properties=("revision",),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Reads the app-namespace checkpoint revision so a process holding a "
+            "stale in-memory copy reloads the durable one before serving a "
+            "workflow detail read. Operational state (ADR-0004/0005), outside "
+            "the canonical projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.run.revision",
+        surface="Neo4jCheckpointStore.run_revision / stale-write check",
+        source_file=f"{CORE}/agents/checkpoint_store.py",
+        snippet="MATCH (r:{LABEL_AGENT_RUN} {{uid: $uid}})",
+        also=("RETURN coalesce(r.revision, 0) AS revision LIMIT 1",),
+        labels=("Canon__AgentRun",),
+        relationships=(),
+        properties=("revision",),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Reads the app-namespace run metadata revision so a metadata write "
+            "is a compare-and-set and cannot clobber a newer row another "
+            "process wrote. Operational state (ADR-0004/0005), outside the "
+            "canonical projection parity harness."
+        ),
+    ),
+    ReadPath(
+        id="agent.experiment_ledger.get",
+        surface="Neo4jLedger.get (broker usage read)",
+        source_file=f"{CORE}/agents/experiment_ledger.py",
+        snippet="MATCH (l:{LABEL_EXPERIMENT_LEDGER} {{uid: $uid}})",
+        labels=("Canon__ExperimentLedger",),
+        relationships=(),
+        properties=("uid",),
+        compat=CompatClass.SCOPED_OUT,
+        note=(
+            "Reads one run's broker ledger so the remaining budget is read "
+            "from the durable store, not a process. App-namespace operational "
+            "state beside :Canon__AgentRun (ADR-0004/0005), outside the "
+            "canonical projection parity harness."
         ),
     ),
     ReadPath(

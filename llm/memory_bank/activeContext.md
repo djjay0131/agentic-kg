@@ -1,11 +1,460 @@
 # Active Context
 
-Last updated: 2026-11-12
+Last updated: 2026-11-28
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
+
+## Broker hardening — durable ledger + a concrete Tier 1 path (2026-12-06, T72)
+
+`feat/experiment-broker-hardening` closes the two gaps that kept the merged
+ADR-0014 tiers from being safe to enable. Every tier stays off by default.
+
+- **Durable ledger.** The broker's per-run ledger moved from process memory to
+  `:Canon__ExperimentLedger` in the Neo4j application namespace, beside
+  `:Canon__AgentRun`. `reserve()` is one Cypher check-and-increment over settled
+  + reserved spend; `settle()` reconciles actual usage; a failed provider call
+  releases the reservation. Two Cloud Run instances racing one run cannot both
+  pass a cap, and a restart does not forget spend.
+- **Concrete network path (ADR-0014 amendment, option b).** The broker is now a
+  dedicated internal-only Cloud Run service (`agentic_kg_api.broker_app`, same
+  image). Its identity has only the signing secret, provider keys and the Neo4j
+  credential for the ledger. The experiment SA is the only `run.invoker`; the
+  experiment VPC resolves `*.run.app` to the Private Google Access VIP it is
+  already allowed to reach. The user-facing API no longer mounts the broker
+  router. `experiment_broker_cidr` stays empty; the old PSC rule is optional.
+- **Rotation accepts current + previous.** The broker verifies with the current
+  key and the `previous` Secret Manager alias, so a rotation does not kill a
+  token minted seconds earlier; versions older than the previous are disabled.
+  The public seed is refused as a signing key and no token is logged or stored
+  in an `EvaluationResult`.
+- **One switch per tier.** `experiment_tier1_enabled` / `experiment_tier2_enabled`
+  (both false) create and wire the broker and datasets. The owner procedure is
+  `docs/operations/enable-real-experiments-runbook.md`: apply, rotate, run
+  `sandbox-check` and read the Tier 1/2 probe verdicts, then use the tier.
+- **Prices are data.** `config/experiment_model_prices.json` is the reviewed
+  table; a model with no entry is rejected (fail closed).
+
+## Real experiment tiers — brokered models + curated datasets (2026-12-06, T71)
+
+`feat/real-experiment-tiers` (ADR-0014) lets the evaluation step run **real**
+experiments instead of only simulations, chosen per proposal by an explicit,
+recorded tier the human approves with its budget.
+
+- **Tiers.** Tier 0 is today's offline simulation and the default. Tier 1 adds
+  metered chat/embedding access through an internal broker; Tier 2 adds curated,
+  manifest-versioned datasets and a longer time/memory budget. A tier whose
+  infrastructure is absent degrades to Tier 0 and the gate records why.
+- **Broker, not an open relay.** The sandbox holds only a short-lived signed run
+  token; the broker verifies the experiment service identity *and* the token,
+  then enforces per-run request/input/output/USD/wall-clock caps and logs each
+  call by model/tokens/cost (never prompt content). The provider key stays in
+  the platform. `/internal/experiments/broker/*` is on the API; Terraform adds a
+  single TCP/443 egress allow to the broker CIDR.
+- **Datasets.** `config/experiment_datasets.json` records name/task/version/
+  licence/source/hash. Tiny fixtures are bundled in the experiment image;
+  larger subsets are read-only from the datasets bucket. `experiment_io.datasets`
+  refuses an unknown name, a hash mismatch or a missing file.
+- **Code prompt.** States the granted tier and the `experiment_io.llm` /
+  `experiment_io.datasets` helpers, forbids inventing data when real data is
+  granted, and requires the script to report models/datasets actually used.
+- **Evidence.** `EvaluationResult`/`ExecutionProvenance`/the provenance envelope
+  carry tier, models, dataset versions, measured-on vs assumed, and usage/cost.
+  Tier 0 is labelled "simulation only" and its verdict is capped at
+  `inconclusive`; a real Tier 1/2 run is labelled real evidence.
+- **Budgets + UI.** The approve_proposal gate renders tier/models/datasets and an
+  editable USD cap; review_evaluation shows usage/cost and measured-vs-assumed.
+  Brokered spend is added to the cycle's per-cycle USD cap.
+- **Deploy.** `sandbox-check` gains a Tier 1 probe (chat+embed and an over-cap
+  call that must be rejected) and a Tier 2 probe (load a fixture), skipped until
+  the infra exists. Terraform is code-only here; the owner apply list is in the
+  ADR. No terraform apply, no IAM change, no secret value read in this PR.
+
+## Tolerant experiment output + workflow list/detail performance (2026-11-28, T70)
+
+`fix/tolerant-experiment-output` fixes the run after #173 that reached
+`review_evaluation` with no evaluation result and then failed: the generated
+script printed `{"metrics": {"accuracy": "inconclusive"}}`, and
+`_interpret_results` fed the word into `MetricResult(value: float)`.
+
+- **Reading is tolerant.** `agents/experiment_output.py` scans stdout and the
+  backend's `metrics.json` for any complete JSON object (extra text, several
+  lines, truncated/malformed JSON, non-UTF-8 bytes, 2 MB output). Finite
+  numbers, numeric strings and bools become metrics; lists, dicts, null,
+  words and `NaN`/`Infinity` are preserved as text metrics/observations with
+  `parse_notes`. Nothing raises.
+- **Writing has a contract.** `agents/experiment_io.report(metrics=...)`
+  prints one JSON object and moves non-numeric metric values into `notes`;
+  the experiment image copies it to `/app` (`PYTHONPATH=/app`) and the code
+  prompt asks the script to call it.
+- **No interpretation crash.** `EvaluationAgent.run` wraps interpretation and
+  provenance; any error becomes `EvaluationResult(failure_kind=
+  "interpretation", retryable=True)` at the review gate, with the raw
+  stdout/stderr excerpt, and `build_recommendation` offers `retry`.
+- **Schema audit.** `MetricResult` (script output) routes a word to `notes`;
+  `RankedProblem`/`RankedProblemScore`/`ContinuationProposal`/
+  `EvaluationResult` coerce numeric strings/bools and default a non-numeric
+  value instead of raising. Out-of-range *numbers* still fail validation.
+- **List/detail cost.** `GET /api/agents/workflows` now uses one metadata
+  query (`sweep_and_list_workflows`), not `get_status` per run; the detail
+  endpoint does one checkpoint load (`get_workflow_snapshot`). The lease and
+  dispatch sweeps read one metadata snapshot, and both endpoints log timing.
+  A test bounds store calls per request.
+- **Tagged runs.** The default list hides runs with a `tag` (deploy/e2e);
+  `include_tagged=true` shows them and `tag=<name>` filters one suite. The UI
+  has a "Show test runs" toggle.
+- **Deploy.** Changes to `experiment_io.py` trigger the experiment image
+  build; `sandbox-check` prints mixed numeric/non-numeric metrics and asserts
+  the tolerant parser preserves both.
+
+## Finished-execution detection, object-store completion, verdict on every path (2026-11-28, T69)
+
+`fix/execution-terminal-detection` fixes the deploy after #172: the experiment
+Job completed at 18:25:24 but the caller polled the Execution 115 more times and
+reported `job_timeout` at 18:29:29.
+
+- **v2 REST shape.** `_poll_execution` read `status.completionTime` (the
+  v1/gcloud view). The Run Admin v2 Execution carries `completionTime`,
+  `startTime`, `succeededCount`, `failedCount`, `cancelledCount`,
+  `runningCount`, `conditions[].state` and `reconciling` at the **top level**.
+  `is_execution_terminal` / `execution_succeeded` / `execution_condition_message`
+  now flatten both shapes: completionTime; a `Completed`/`Succeeded` condition
+  with `CONDITION_SUCCEEDED`/`CONDITION_FAILED`/`CONDITION_CANCELLED` (v2) or
+  `status: "True"/"False"` (v1); or finished counts with `runningCount == 0`.
+  An in-flight operation that omits `done` is detected by its `.../operations/`
+  name.
+- **Objects are the contract.** While polling, every few GETs `_poll_execution`
+  also checks for `result.json` / `error.json` under the experiment prefix and
+  returns a marked completion if either appeared, so a lagging control plane
+  cannot turn a finished experiment into a timeout. `_collect` treats
+  `result.json` with `exit_code == 0` as success.
+- **Verdict on every exit path.** `agentic-kg sandbox-check` prints
+  `SANDBOX_CHECK_VERDICT {...}` as the last stdout line for success, every
+  failure category, skip and an unexpected exception (the exception is caught
+  and reported). httpx/httpcore request logs are pinned to WARNING in the check
+  and workflow worker. `deploy-master`/`gcp-diagnose` read the verdict they
+  already grep for.
+- **Job definition formatter.** A gcloud v1 **Job** nests the task template at
+  `spec.template.spec.template.spec`; #172's fixture used the Execution shape
+  (`spec.template.spec`), so tests passed and the real Job printed blank
+  `image`/`serviceAccount`/`vpcAccess`. `scripts/format_run_job.py` now tries
+  the v1 Job path first and falls back to a recursive task-template search.
+  Recorded v2 Execution fixtures (`running`, `succeeded`, `failed`,
+  `cancelled`) and operation fixtures drive the terminal tests.
+
+## Experiment script visibility, fail-fast execution, Job diagnosis (2026-11-28, T68)
+
+`fix/experiment-script-visibility` fixes the three defects #171's CI diagnosis
+exposed on Deploy Master 46165148695 (the runner could not see the uploaded
+script, the worker polled the run operation for 330 s after the execution
+failed, and the Job-definition formatter printed blanks).
+
+- **Runner reads GCS with visible errors.** `experiment_runner` now calls the
+  GCS JSON API directly instead of `blob.exists()` (which maps every 404 to
+  `False` and hides the body). 401 / 403 / 404 / 5xx are reported with status,
+  body excerpt and the service-account email, e.g.
+  `permission denied (403) reading gs://… as <sa>`. When the configured
+  endpoint is a Private Google APIs VIP the request carries the canonical
+  `Host: storage.googleapis.com`: the VIP is reached by address but routes on
+  the API host, so `Host: private.googleapis.com` returns 404 for an object
+  that exists. The worker also reads its own upload back before starting the
+  Job, so a name mismatch fails at the worker.
+- **`error.json`.** Every runner failure writes `{stage, category, message,
+  status, body_excerpt, last_log}` beside the script. The backend/check read it
+  and classify `download`/`exec`/`upload` as infrastructure; a non-zero script
+  with `result.json` is still an experiment result.
+- **Fail fast.** `POST :run` returns a long-running operation, not an
+  Execution. `_poll_execution` now polls the operation's `done` (and its
+  `error`/`response.name`), then the Execution's `completionTime`, and returns
+  at the first terminal state with the Completed condition message. This is why
+  the pre-fix deploy waited 330 s for an execution that failed in seconds.
+- **Diagnosis formatter.** `scripts/format_run_job.py` renders image, command,
+  args, timeout, maxRetries, serviceAccount, vpcAccess, resources and env
+  **names** from either gcloud's v1 (`spec.template.spec`) or the v2
+  (`template.template`) shape; `deploy-master` and `gcp-diagnose` use it, and a
+  test runs it against a recorded JSON fixture. `build-images` parses services
+  as exact comma tokens and prints the parsed set, so `if [ "false" = "true" ]`
+  can no longer silently skip the experiment image.
+- **IAM / cleanup reconciliation.** The experiment Job runs as
+  `agentic-kg-experiment-${env}` with conditional `objectViewer` +
+  `objectCreator` on `…/objects/<prefix>/`; the sandbox-check cleanup runs as
+  the ingest Job's default compute identity, which can delete, so "deleted 2
+  object(s)" does not contradict #170 (the *experiment* SA has no deleter).
+
+## Sandbox endpoint is per runtime; deploy-time sandbox check (2026-11-28, T66)
+
+`fix/sandbox-from-worker-job` fixes the staging run after #169 where the
+evaluation experiment failed with `RetryError: ... private.googleapis.com ...
+upload ... script.py`. The workflow step runs in the ingest Job, but #167 had
+persisted the API service's `SandboxConfig` (including
+`EXPERIMENT_GCS_ENDPOINT=https://private.googleapis.com`) into run metadata and
+the worker reused it. The API and ingest Job share the application VPC
+(`PRIVATE_RANGES_ONLY`) and the default compute service account, so the worker
+does not lack IAM or a bucket/Job grant; it lacks a path to the *private* VIP,
+which only the experiment Job's dedicated VPC + Private Google Access provides.
+
+- **Endpoint resolved where the sandbox runs.** `sandbox_config_from_metadata`
+  ignores `gcs_endpoint` (and the probe/timeout knobs) from metadata; the worker
+  keeps its own env/default. `resolve_gcs_endpoint` probes the configured
+  endpoint with a 5 s TCP connect and logs a fallback to
+  `https://storage.googleapis.com`, which Cloud Run managed egress reaches. The
+  API no longer persists `gcs_endpoint` in run metadata either.
+- **Fail fast.** GCS reads/writes use `EXPERIMENT_GCS_REQUEST_TIMEOUT_SECONDS`
+  (default 30) with client retries disabled, so a blocked path reports the real
+  error instead of a 120 s `RetryError`. The experiment runner uses the same
+  short timeout with its own private endpoint.
+- **Deploy gate.** `agentic-kg sandbox-check` (routed from `job_runner`, run by
+  `deploy-master` through the ingest Job's args override after `llm-check` and
+  `workflow selfcheck`) uploads a tiny script, executes the experiment Job,
+  polls, reads the result back and attempts cleanup. It reports `connectivity`,
+  `permission`, `not_found`, `job_timeout` or `job_failed`. Cleanup is best
+  effort: the runtime SA has no `storage.objects.delete`; the 30-day lifecycle
+  rule covers leftovers.
+- **Review gate text.** The `review_evaluation` recommendation is now the short
+  `evaluation verdict <x>` (plus provenance abstention). The full limitation is
+  kept out of the one-line header, stored up to 1000 chars and rendered wrapped
+  under LIMITATIONS.
+
+## Cross-process workflow state: durable store is the source of truth (2026-11-28, T65)
+
+`fix/cross-process-workflow-state` fixes the staging split after #168: the list
+showed `waiting_checkpoint` / `review_evaluation` while the detail page still
+showed `current_step=approve_proposal`, no `evaluation_result`, messages ending
+at the dispatch line and a frozen heartbeat. `DurableCheckpointSaver` subclasses
+`InMemorySaver` and loaded a thread once, so the API kept serving the gate it
+last saw while the Cloud Run Job advanced the durable checkpoint.
+
+- **Revisioned checkpoints.** Each stored payload carries a monotonically
+  increasing `revision` (and the node/row keeps it as a property). Before every
+  `get_tuple`/`list`, `DurableCheckpointSaver` compares the stored revision and
+  reloads a newer thread, discarding the stale in-memory copy. `get_state`,
+  `get_status`, `list`, `apply_checkpoint_decision` and `advance_workflow` all go
+  through that read.
+- **Compare-and-set writes.** `save_thread` / `save_run` accept
+  `expected_revision`; a stale writer gets `CheckpointConflictError` and the
+  newer stored row is untouched. The saver adopts the newer copy before
+  surfacing the conflict. Run-metadata writes replay only this process's delta
+  onto a newer row rather than writing a whole stale copy.
+- **Durable metadata is the base for reads.** Every mutation persists
+  synchronously, so the stored row is never older than the local copy; the merge
+  no longer lets the creating process mask the worker's heartbeat/status.
+- **Server-side gate check.** A decision must name the gate currently pending in
+  durable state. A stale gate (or a decision while a step is in flight) returns
+  **409** with `requested_gate` and the actual `pending_gate`; the UI refetches
+  and offers the right gate. `GateMismatchError` is also handled by the Research
+  Loop router.
+- **Detail evidence.** `GET /api/agents/workflows/{id}` returns `pending_gate`
+  and `gate_recommendation` (ADR-0013 helper). `EvaluationResult` now carries the
+  experiment `plan`, the actual generated script (`code_generated` used to hold
+  stdout on failure), `execution_exit_code` and `execution_stderr`; the review
+  gate renders plan/script/exit/stdout/stderr/metrics/recommendation, and the
+  completed run renders a readable synthesis report.
+- **Selfcheck deploy gate.** `workflow selfcheck` now builds a second saver over
+  the same store, reads the run before the worker advances, and asserts the
+  API-visible state matches the worker's new gate. (It cannot reach the API from
+  the Job without a URL/token; the runner boundary is the same state.)
+- **Tests.** Two savers over one store: A reads/decides, B advances, and A sees
+  every step without a restart; stale-gate decisions raise `GateMismatchError`
+  and return 409 through the API; store CAS rejects a stale write and keeps the
+  newer state. The compiled-graph and API walks still reach synthesis.
+
+## Async dispatch fallback, visible outcome, watchdog (2026-11-28, T64)
+
+`fix/async-dispatch-fallback` fixes the regression after #167: a `select_problem`
+approval was persisted but the run stayed at `waiting_checkpoint` with the old
+gate, no error and no worker. Root causes the fix addresses:
+
+- **Metadata shape.** #167 wrote the worker's execution settings at the top
+  level of the run metadata, while `workflow_job` read them under `execution`,
+  so the Job silently used Docker sandbox defaults. Both shapes are written
+  now and both are read.
+- **Dispatch outcome is evidence.** `CloudRunJobDispatcher.dispatch` returns a
+  `DispatchOutcome` (dispatched / refused / failed, execution name, error).
+  The runner persists `execution_mode`, `dispatch_result`, `job_execution`,
+  `dispatch_error`, `dispatched_at` and `worker_started_at` on the run and
+  appends a line to the activity log. The API list/detail responses expose
+  those fields.
+- **Dispatch is not a heartbeat.** A successful dispatch no longer writes
+  `heartbeat_at`; the Job writes `worker_started_at` + heartbeat as its first
+  action. A watchdog on read/list (`WORKFLOW_DISPATCH_WATCHDOG_SECONDS`,
+  default 120) fails a run whose decision was applied but produced no worker,
+  naming the dispatch result and execution. The existing 180 s lease still
+  closes a worker that started and died.
+- **No masking / no stale cache.** `get_state` presents the metadata's
+  `running` while a step is in flight instead of the gate whose decision was
+  written. Metadata reads merge the durable copy over the creating process's
+  in-memory row for Job-owned runs, so the API sees the worker's heartbeat and
+  a later decision cannot clobber it.
+- **Self-check deploy gate.** `agentic-kg workflow selfcheck` (also
+  `workflow_job`) creates a tagged run, runs ranking to `select_problem`,
+  asserts candidates, and cancels it. `deploy-master` runs it through the
+  ingest Job's args override (the `llm-check` mechanism), so a broken worker
+  entrypoint/env fails the deploy without a browser.
+- **Deploy leftovers.** The two untagged runs each deploy left at
+  `select_problem` came from the core `test_start_workflow_returns_run_id` e2e
+  and the API WebSocket e2e; both now send a `tag` and cancel in a `finally`.
+- **Tests.** Permission-denied resume completes in-request; accepted-but-dead
+  dispatch fails by name; a started worker reaches the next gate; two runners
+  over one store share the Job heartbeat; and the real
+  `python -m agentic_kg.job_runner workflow resume <id>` is driven as a
+  subprocess over a file-backed store (catches arg/entrypoint errors).
+
+## Asynchronous workflow steps + LLM timeouts + reviewable sandbox failures (2026-11-28, T63)
+
+`feat/async-workflow-steps` fixes the staging run that passed ranking and all
+three early gates but failed evaluation with `OpenAI extraction failed: Request
+timed out`. Evaluation (code generation + Cloud Run Job sandbox) ran inside the
+HTTP gate request; the request deadline was shorter than the real call.
+
+- **Async gate resumption.** `WorkflowRunner` now separates
+  `create_workflow` / `apply_checkpoint_decision` from `advance_workflow`. The
+  API `POST /workflows` and both decision endpoints (Workflows detail and
+  Research Loop) persist the decision, dispatch the continuation to a Cloud Run
+  Job execution of the existing `job` image with an args override
+  (`workflow resume <run_id>`), and answer **202** with the running row. When
+  the Job cannot be started (no coordinates, or the API SA lacks
+  `roles/run.jobsExecutorWithOverrides` on the Job) the runner logs the missing
+  grant and falls back to the historical in-request path, so nothing regresses.
+  The Job reads the durable checkpoint + run metadata in Neo4j; settings the
+  ingest Job does not carry (`AGENT_GRAPH_SOURCE`, the experiment sandbox
+  coordinates) are persisted in run metadata, so no Terraform change is needed.
+- **Liveness.** Run metadata carries `heartbeat_at`/`lease_until`. The worker
+  extends the lease every 15 s (default lease 180 s); the API closes an expired
+  lease as `failed` on read/list/startup instead of hanging. The sandbox call
+  now runs in a thread, so a blocking Cloud Run poll cannot freeze the
+  heartbeat. The worker refreshes the owning research cycle (`sync_cycle_run`),
+  so a newly reached gate appears without waiting for the next scheduled tick.
+- **LLM timeouts as config.** `LLM_REQUEST_TIMEOUT_SECONDS` (default 180 s) with
+  per-call-site floors (`evaluation.code_generation` 600 s), explicit per-call
+  timeout/effort, one timeout retry with backoff, and `LLMTimeoutError` naming
+  call site, timeout and budget. The instructor `JSON_SCHEMA`
+  `create_with_completion` path has no stable streaming variant that preserves
+  usage/finish_reason, so this PR relies on the bounded timeout + heartbeat
+  rather than streaming. Code generation asks for a compact plan + <=120-line
+  script under ADR-0009 constraints (no network/secrets/subprocesses; stdlib +
+  numpy/scipy/scikit-learn/pandas; 5-minute budget) at `reasoning_effort="low"`.
+- **Sandbox failures stay reviewable.** Script non-zero, sandbox timeout and a
+  backend that cannot start all become a failed `EvaluationResult` at
+  `review_evaluation`; the compiled-graph and API e2e tests pin all three.
+- **llm-check** gains a code-generation probe at the real budget/effort/timeout.
+- **Deploy test cleanup.** The post-deploy Playwright workflow tags its runs and
+  cancels them in a `finally`, and sweeps only its own tagged leftovers, so
+  deploys stop leaving workflows at `select_problem`.
+
+## Bound identifiers + adversarial e2e + readable gates (2026-11-28, T62)
+
+`fix/bind-ids-and-gate-ui` fixes the first staging run that passed ranking and
+the first two gates but failed evaluation with `Problem not found:
+llm-hallucination-knowledge-graphs`. The continuation model wrote its own slug
+into `proposal.problem_id`, and evaluation looked the problem up by it.
+
+- **Ids are bound in code.** Continuation always overwrites `problem_id` with
+  `state.selected_problem_id` (logging a mismatch); evaluation and synthesis do
+  the same before loading context, and synthesis binds `source_problem_id` to
+  the selected problem. Legacy relation endpoints the graph does not know are
+  dropped instead of written; canonical status updates use the selected id, not
+  the model's. Ranking already validates batch ids against the candidate set.
+- **Adversarial e2e.** The compiled-graph and API walks make the fake transport
+  return an invented `problem_id` (plus an invented ranking id with a perfect
+  score, invented synthesis endpoints, extra fields and long text). The walk to
+  synthesis still passes; the invented ranking id is ignored and the proposal
+  and evaluation carry the selected id.
+- **Sandbox failures are reviewable.** A backend that cannot start, or a script
+  that fails/times out, becomes a failed `EvaluationResult` at
+  `review_evaluation`, not a failed run. Cloud Run Job polling waits 30 s past
+  the per-run budget so the platform's own timeout is observed.
+- **UI.** The Select Problem gate shows the statement and domain with score and
+  rationale secondary; Approve Proposal renders title/methodology/outcome/
+  steps/metrics/confidence with collapsible raw JSON. `WorkflowSummary` now
+  carries `total_steps`/`completed_steps`, and the list computes them from the
+  checkpoint state instead of leaving the default zero.
+- **Staging provenance.** `AGENT_GRAPH_SOURCE` (Terraform
+  `agent_graph_source`) still selects `legacy` on staging, which is why the
+  proposal envelope abstains. The canonical path needs the `migration` extra
+  (the API image has it) and a populated `:Canon__Problem` read model; the
+  nightly ingest is still `legacy`, so flipping the setting is not yet safe.
+  Terraform changes after the 2026-11-10 apply (the `LLM_*` surface) need one
+  apply to be present on the staging services; code defaults match them.
+
+## Workflow routing + compiled-graph e2e + durable run metadata (2026-11-27, T61)
+
+`fix/workflow-routing-e2e` fixes the staging-only `KeyError: 'continue'` after
+#164: the conditional edge after `ranking` mapped `"select_problem"` while
+`_should_continue_after_agent` returns `"continue"`. Every router now declares
+its possible returns as a `Literal`, `workflow_edges()` is the single source of
+the path maps, and `_checked_path_map` validates each map at graph-build time;
+a test asserts every declared return is a key and that a missing key raises.
+
+The gap the five staging failures exposed was tests mocking the wrong layer.
+`packages/core/tests/agents/test_workflow_e2e.py` now walks the compiled
+production graph through the real `WorkflowRunner`, real agents and real
+`OpenAIClient`/instructor (only the HTTP transport faked), a fake `GraphPort`
+with 20 candidates and a fake sandbox, over
+`DurableCheckpointSaver(InMemoryCheckpointStore)`. It asserts each gate's
+status/current_step, provenance envelopes, ADR-0013 gate-agreement records
+(through a real `ResearchCycleService`), a restart between gates, and a clean
+rejection at each gate. `packages/api/tests/test_workflow_e2e.py` mirrors the
+walk through TestClient using the Workflows-page and Research-Loop payloads.
+
+Two further defects the tests exposed: gate stops presented the previous agent
+as `current_step` and `running` (now the pending gate and
+`waiting_checkpoint`), and a rejected gate left the run `running` (now a
+terminal `rejected`). Run metadata was process-memory only, so deploy/scale-out
+emptied the list and split a gate decision from the run; it is now persisted on
+`:Canon__AgentRun` beside the checkpoints and listed/resumed by a fresh runner.
+
+## Reasoning-aware token budgets + batched ranking (2026-11-27, T60)
+
+`fix/llm-token-budgets` fixes the staging ranking failure after #163:
+`finish_reason="length"` ("output is incomplete due to a max_tokens length
+limit") because reasoning tokens count against the old output-sized 4096 budget.
+`agentic_kg.llm_config` now owns the completion budget:
+`LLM_MAX_OUTPUT_TOKENS` (default 16384, ceiling 32768) with per-call overrides
+(evaluation code 24576; others max(env, override)); `LLM_RANKING_BATCH_SIZE`
+(default 8). Terraform sets `LLM_MAX_OUTPUT_TOKENS` next to `LLM_MODEL` for the
+API and every LLM Job. Agents pass their budget per call (the clients are
+shared), so the previously unused `AgentLLMConfig.max_tokens` is now live.
+
+Ranking scores candidates in bounded batches with a compact `(id, score, short
+rationale)` schema (`RankingBatchResult`), merges by id, sorts by score, and
+ignores ids outside the batch. Any call that hits the length limit retries once
+at `min(2×budget, ceiling)` and then raises `LLMTruncationError` naming the call
+site, budget and reasoning effort. Token usage (input, reasoning, output) is
+logged per call and recorded in `ResearchState.llm_usage`; there is still no
+per-call USD hook in the cycle, which keeps the documented estimate. `agentic-kg
+llm-check` adds a ranking-batch probe so deploy/nightly fail on truncation.
+
+The larger budget exposed an over-reservation in the SM-6 throttle: reserving
+the full 16384 made a 30k-TPM smoke run wait ~34 s per ~2k-token call and hit
+the 30-minute job limit. The throttle now reserves at most
+`OPENAI_TPM_RESERVE_TOKENS` (default 4096) before a call and charges the
+provider-reported total above that reserve after the call. That is a pacing
+fix, not a threshold change: actual usage is still accounted for.
+
+Tests: budget/batch precedence (`tests/test_llm_config.py`), batch/merge
+(`tests/agents/test_ranking.py`), truncation retry over a fake HTTP transport
+(`tests/extraction/test_openai_request_shape.py`), llm-check probe
+(`tests/extraction/test_llm_check.py`). A session-autouse fixture pins the TPM
+bucket high and resets it per test so unit tests do not sleep on the real clock.
+
+## Configurable LLM models + failed workflow state (2026-11-27, T57)
+
+Staging failed every LLM call because extraction defaulted to a retired model.
+`fix/llm-model-config` puts model choice in one surface:
+`LLM_PROVIDER` / `LLM_MODEL` / `EMBEDDING_MODEL`, resolved by
+`agentic_kg.llm_config` and set explicitly in Terraform for the API and every
+LLM-calling Job (`gpt-6.2-sol`, `claude-sonnet-5-5`, `text-embedding-3-small`;
+the embedding model keeps the 1536-dimension index). `agentic-kg llm-check`
+makes one tiny real structured call per model; deploy-master runs it after a
+deploy and the nightly Job runs it before ingest, so a retired model fails the
+deploy/run with the provider's message. Agent-node failures now set
+`status=failed` in state, the graph routes a failed node to `END`, the runner
+records the failing step and error, the API/list/detail show Failed with the
+message, and startup closes `running` runs that have no resumable checkpoint.
+Tests: `tests/test_llm_config.py` (precedence + retired-id denylist),
+`tests/agents/test_runner.py`, `test_workflow.py`, `tests/pipeline/test_nightly.py`.
 
 ## Gate agreement evidence (2026-11-27, T55)
 

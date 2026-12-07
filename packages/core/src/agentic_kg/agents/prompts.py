@@ -40,6 +40,30 @@ Problems:
 
 Score each problem and provide rationale. Return results sorted by overall score descending."""
 
+# Ranking is scored in bounded batches. This prompt asks for the compact
+# response the batch schema accepts: the caller already has the statements, so
+# repeating them only makes the visible output grow (and competes with the
+# reasoning budget).
+RANKING_BATCH_SYSTEM_PROMPT = """You are a research strategist who evaluates and ranks open \
+research problems.
+
+For EACH problem in the batch, return only:
+- the problem id exactly as given,
+- one overall score from 0 to 1, and
+- ONE short sentence of rationale.
+
+Weigh tractability (0.4), data availability (0.3) and cross-domain impact (0.3) \
+when choosing the overall score. Do not restate the problem statement."""
+
+RANKING_BATCH_USER_PROMPT = """Score the following {count} research problems.
+
+Topic filter: {topic}
+Problems:
+
+{problems_text}
+
+Return one id, one score and one short rationale per problem."""
+
 # =============================================================================
 # Continuation Agent Prompts
 # =============================================================================
@@ -106,13 +130,14 @@ Given a continuation proposal for a research problem, you must:
 3. **Identify Limitations**: What could go wrong or limit the evaluation?
 4. **Verdict**: Is this approach promising, inconclusive, or not_viable?
 
-The code will be executed in a sandboxed Docker container with:
+The code will be executed in an isolated sandbox with:
 - Python 3.12 with numpy, scipy, scikit-learn, pandas
-- No network access
-- 5-minute timeout, 2GB memory limit
+- The experiment tier stated in the user prompt decides network and data access
+  (Tier 0 has none; Tier 1/2 may use only the provided broker/dataset helpers)
+- A per-tier timeout and memory limit (Tier 0 is the historical 5-minute budget)
 - Output captured from stdout/stderr"""
 
-EVALUATION_CODE_PROMPT = """Generate a Python evaluation script for this research proposal:
+EVALUATION_CODE_PROMPT = """Generate a compact Python evaluation script for this research proposal:
 
 **Problem:** {statement}
 **Proposed Methodology:** {methodology}
@@ -121,13 +146,40 @@ EVALUATION_CODE_PROMPT = """Generate a Python evaluation script for this researc
 **Datasets:** {datasets}
 **Steps:** {steps}
 
-Write a self-contained Python script that:
-1. Simulates or implements the proposed methodology
-2. Evaluates against the specified metrics
-3. Prints results as JSON to stdout: \
-{{"metrics": {{"metric_name": value, ...}}, "success": true/false}}
+Return two fields:
+1. **plan** — at most 5 short bullets describing the simulation and metrics.
+2. **code** — a self-contained Python script (<= 120 lines) that:
+   - Simulates or implements a tractable version of the proposed methodology
+   - Evaluates against the specified metrics
+   - Finishes well within a 5-minute CPU budget
+   - Reports results through the sandbox helper at the very end:
 
-Use only standard libraries + numpy, scipy, scikit-learn, pandas."""
+     from experiment_io import report
+     report(
+         metrics={{"accuracy": 0.62, "f1": 0.58}},  # name -> FINITE NUMBER only
+         verdict="promising",                     # optional: promising,
+                                                  # inconclusive, not_viable
+         notes=["what was simulated and what was not"],  # optional
+         artifacts={{"rows": 1000}},              # optional, JSON-serialisable
+     )
+
+   - ``metrics`` is the ONLY place a number belongs. Never put a verdict
+     string, a list, a dict or ``None`` in ``metrics``: a non-numeric value is
+     moved to ``notes`` by the helper, but it will not be treated as a metric.
+   - If the helper import fails, print the same JSON object yourself as the
+     last stdout line:
+     {{"metrics": {{"metric_name": 0.0}}, "verdict": "inconclusive",
+       "notes": ["..."]}}
+   - Do not print JSON anywhere else and do not print anything after it.
+
+{tier_instructions}
+
+Sandbox constraints (ADR-0009/ADR-0014): no general network access, no secrets
+or credentials, no filesystem writes outside the working directory, and no
+subprocesses. Tier 1/2 model and dataset access is ONLY through
+``experiment_io``; everything else uses the standard library plus numpy, scipy,
+scikit-learn and pandas. When no real data is granted, prefer a small
+deterministic simulation over a long training run, and say so in ``notes``."""
 
 # =============================================================================
 # Synthesis Agent Prompts

@@ -19,12 +19,19 @@ from agentic_kg.extraction.llm_client import (
     _parse_retry_after,
     _rate_limit_wait,
     _read_tpm_budget,
+    _read_tpm_reserve,
     create_llm_client,
     estimate_tokens,
     get_anthropic_client,
     get_openai_client,
     get_tpm_limiter,
     reset_llm_clients,
+    tpm_reserve,
+)
+from agentic_kg.llm_config import (
+    DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_OPENAI_MODEL,
 )
 from pydantic import BaseModel
 from tenacity import RetryError
@@ -101,9 +108,9 @@ class TestLLMConfig:
         config = LLMConfig()
 
         assert config.provider == LLMProvider.OPENAI
-        assert config.model == "gpt-4-turbo"
+        assert config.model == DEFAULT_OPENAI_MODEL
         assert config.temperature == 0.1
-        assert config.max_tokens == 4096
+        assert config.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS
         assert config.max_retries == 3
 
     def test_custom_config(self):
@@ -131,6 +138,7 @@ class TestLLMConfig:
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "anthropic-key"}):
             config = LLMConfig(provider=LLMProvider.ANTHROPIC)
             assert config.api_key == "anthropic-key"
+            assert config.model == DEFAULT_ANTHROPIC_MODEL
 
 
 class TestLLMExceptions:
@@ -229,6 +237,69 @@ class TestOpenAIClient:
         assert result.content.title == "Test Title"
         assert result.usage.total_tokens == 80
         assert result.finish_reason == "stop"
+        # Current OpenAI models reject the legacy `max_tokens` parameter; the
+        # completion budget must go through `max_completion_tokens`.
+        kwargs = (
+            mock_instructor.chat.completions.create_with_completion.call_args.kwargs
+        )
+        assert kwargs["max_completion_tokens"] == client.config.max_tokens
+        assert "max_tokens" not in kwargs
+        # Structured extraction goes through schema-constrained outputs, not
+        # function tools, and the reasoning effort is explicit. Reasoning
+        # requests reject sampling parameters, so temperature is omitted.
+        assert kwargs["response_model"] is SampleExtraction
+        assert kwargs["reasoning_effort"] == "medium"
+        assert "temperature" not in kwargs
+        assert "tools" not in kwargs
+        assert "functions" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_extract_sends_none_effort_with_temperature(self):
+        """An explicit non-reasoning effort keeps the sampling parameter."""
+        config = LLMConfig(
+            provider=LLMProvider.OPENAI,
+            api_key="test-key",
+            reasoning_effort="none",
+        )
+        client = OpenAIClient(config)
+        mock_completion = MagicMock()
+        mock_completion.usage = MagicMock(
+            prompt_tokens=1, completion_tokens=1, total_tokens=2
+        )
+        mock_completion.choices = [MagicMock(finish_reason="stop")]
+        mock_instructor = MagicMock()
+        mock_instructor.chat.completions.create_with_completion = AsyncMock(
+            return_value=(
+                SampleExtraction(title="t", summary="s", confidence=0.5),
+                mock_completion,
+            )
+        )
+
+        with patch.object(client, "_get_instructor_client", return_value=mock_instructor):
+            await client.extract(prompt="Extract", response_model=SampleExtraction)
+
+        kwargs = (
+            mock_instructor.chat.completions.create_with_completion.call_args.kwargs
+        )
+        assert kwargs["reasoning_effort"] == "none"
+        assert kwargs["temperature"] == config.temperature
+        assert "tools" not in kwargs
+        assert "functions" not in kwargs
+
+    def test_instructor_client_uses_json_schema_mode(self, client):
+        """The OpenAI instructor client must not default to function tools."""
+        import instructor
+
+        fake_sdk = object()
+        with patch.object(client, "_get_client", return_value=fake_sdk), patch(
+            "instructor.from_openai"
+        ) as from_openai:
+            from_openai.return_value = MagicMock()
+            client._get_instructor_client()
+
+        args, kwargs = from_openai.call_args
+        assert args[0] is fake_sdk
+        assert kwargs["mode"] is instructor.Mode.JSON_SCHEMA
 
     @pytest.mark.asyncio
     async def test_extract_rate_limit_error(self, client):
@@ -593,7 +664,7 @@ class TestRateLimitWait:
 
 
 class TestGetOpenAIClientModel:
-    """AC-4: extraction model is env-first, default gpt-4-turbo."""
+    """AC-4: extraction model is env-first, with a current default."""
 
     def setup_method(self):
         reset_llm_clients()
@@ -602,25 +673,28 @@ class TestGetOpenAIClientModel:
         reset_llm_clients()
 
     def test_default_model_when_env_and_arg_unset(self, monkeypatch):
+        monkeypatch.delenv("LLM_MODEL", raising=False)
         monkeypatch.delenv("OPENAI_EXTRACTION_MODEL", raising=False)
         client = get_openai_client()
-        assert client.config.model == "gpt-4-turbo"
+        assert client.config.model == DEFAULT_OPENAI_MODEL
 
-    def test_env_overrides_default(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_EXTRACTION_MODEL", "gpt-4o")
+    def test_legacy_env_overrides_default(self, monkeypatch):
+        monkeypatch.delenv("LLM_MODEL", raising=False)
+        monkeypatch.setenv("OPENAI_EXTRACTION_MODEL", "gpt-6-luna")
         client = get_openai_client()
-        assert client.config.model == "gpt-4o"
+        assert client.config.model == "gpt-6-luna"
 
     def test_env_wins_over_explicit_arg(self, monkeypatch):
         """The env lever must reach even callers that pass an explicit model."""
-        monkeypatch.setenv("OPENAI_EXTRACTION_MODEL", "gpt-4o")
-        client = get_openai_client(model="gpt-4-turbo")
-        assert client.config.model == "gpt-4o"
+        monkeypatch.setenv("LLM_MODEL", "gpt-6-luna")
+        client = get_openai_client(model="gpt-6.2-sol")
+        assert client.config.model == "gpt-6-luna"
 
     def test_arg_used_when_env_unset(self, monkeypatch):
+        monkeypatch.delenv("LLM_MODEL", raising=False)
         monkeypatch.delenv("OPENAI_EXTRACTION_MODEL", raising=False)
-        client = get_openai_client(model="gpt-4o-mini")
-        assert client.config.model == "gpt-4o-mini"
+        client = get_openai_client(model="gpt-6-luna")
+        assert client.config.model == "gpt-6-luna"
 
 
 def _mock_instructor_ok():
@@ -682,7 +756,9 @@ class TestExtractThrottle:
 
         prompt = "p" * 40
         system = "s" * 40
-        expected = estimate_tokens(prompt, system, client.config.max_tokens)
+        expected = estimate_tokens(
+            prompt, system, tpm_reserve(client.config.max_tokens)
+        )
 
         with patch.object(client, "_get_instructor_client", return_value=mock_instructor):
             with patch(
@@ -743,7 +819,7 @@ class TestExtractThrottle:
                     await client.extract(prompt="p", response_model=SampleExtraction)
 
         assert any(
-            "TPM throttle: ~" in r.message and "OPENAI_EXTRACTION_MODEL" in r.message
+            "TPM throttle: ~" in r.message and "LLM_MODEL" in r.message
             for r in caplog.records
         )
 
@@ -804,6 +880,72 @@ class TestExtractThrottle:
                     await client.extract(prompt="p", response_model=SampleExtraction)
 
         assert any("TPM throttle: waited 3.5s" in r.message for r in caplog.records)
+
+
+    @pytest.mark.asyncio
+    async def test_reconciles_actual_usage_over_the_reservation(self, client):
+        """A response larger than the bounded reserve is charged before return."""
+        mock_instructor, _ = _mock_instructor_ok()
+        completion = MagicMock()
+        completion.usage = MagicMock(
+            prompt_tokens=1000, completion_tokens=18000, total_tokens=19000
+        )
+        completion.choices = [MagicMock(finish_reason="stop")]
+        mock_instructor.chat.completions.create_with_completion = AsyncMock(
+            return_value=(
+                SampleExtraction(title="T", summary="S", confidence=0.9),
+                completion,
+            )
+        )
+
+        acquired: list[float] = []
+
+        async def record_acquire(est):
+            acquired.append(est)
+            return 0.0
+
+        limiter = MagicMock()
+        limiter.wait_estimate.return_value = 0.0
+        limiter.capacity = 30000
+        limiter.acquire = AsyncMock(side_effect=record_acquire)
+
+        prompt = "p" * 40
+        system = "s" * 40
+        expected = estimate_tokens(
+            prompt, system, tpm_reserve(client.config.max_tokens)
+        )
+
+        with patch.object(client, "_get_instructor_client", return_value=mock_instructor):
+            with patch(
+                "agentic_kg.extraction.llm_client.get_tpm_limiter",
+                return_value=limiter,
+            ):
+                await client.extract(
+                    prompt=prompt,
+                    response_model=SampleExtraction,
+                    system_prompt=system,
+                )
+
+        assert acquired == [expected, 19000 - expected]
+
+
+class TestTpmReserve:
+    """The pre-call reservation is bounded; actual usage is reconciled later."""
+
+    def test_reserve_is_capped_at_the_default(self):
+        assert tpm_reserve(16384) == 4096
+
+    def test_reserve_never_exceeds_a_small_budget(self):
+        assert tpm_reserve(1000) == 1000
+
+    def test_reserve_env_override(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_TPM_RESERVE_TOKENS", "2048")
+        assert tpm_reserve(16384) == 2048
+
+    def test_malformed_reserve_raises(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_TPM_RESERVE_TOKENS", "lots")
+        with pytest.raises(ValueError, match="OPENAI_TPM_RESERVE_TOKENS"):
+            _read_tpm_reserve()
 
 
 class TestExtractRetryAfterWarn:

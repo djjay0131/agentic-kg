@@ -26,6 +26,18 @@ env:
 permissions:
   contents: read
 
+# Staging deploys must be strictly serial: two pushes to master a few seconds
+# apart used to run their deploys concurrently, and the older commit's deploy
+# could finish last (runs 46040927025 / 46040957438). A single repository-wide
+# group is shared with deploy-branch.yml when it targets staging. A queued run
+# waits; it never cancels an in-flight deploy, so a cancellation cannot leave a
+# half-rolled environment. The default queue (`single`) also drops a superseded
+# pending run in favour of the newest, and the `staging-head-guard` job below
+# makes the newest commit win even if GitHub's FIFO ordering slips.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
 jobs:
   # Detect which packages changed
   changes:
@@ -51,6 +63,9 @@ jobs:
               - 'packages/api/**'
               - 'packages/core/**'
               - 'docker/Dockerfile.api'
+              # The API/broker image copies config/, so a price-table change
+              # must rebuild it (the broker meters from this file).
+              - 'config/experiment_model_prices.json'
             ui:
               - 'packages/ui/**'
               - 'packages/core/**'
@@ -64,7 +79,12 @@ jobs:
               - 'docker/Dockerfile.job'
             experiment:
               - 'packages/core/src/agentic_kg/agents/experiment_runner.py'
+              - 'packages/core/src/agentic_kg/agents/experiment_io.py'
               - 'docker/Dockerfile.experiment'
+              # Bundled Tier 2 manifest + fixtures are copied into the image
+              # (ADR-0014); a change here must rebuild it, not ship a stale one.
+              - 'config/experiment_datasets.json'
+              - 'config/datasets/**'
 
   # Run full test suite
   test:
@@ -105,11 +125,42 @@ jobs:
             -m "not integration and not costly" \
             -x --tb=short
 
+  # Newest-wins guard. Concurrency serialises runs, but GitHub does not
+  # guarantee the order in which queued runs acquire the group; the older run
+  # of two closely spaced pushes could still execute after the newer one. This
+  # job skips the build and deploy when origin/<branch> has moved past this
+  # commit in a path that would itself trigger a deploy. A docs-only commit
+  # after this one does not supersede it (see scripts/staging_deploy_guard.sh).
+  # Full history is fetched so the guard can diff this commit against HEAD.
+  staging-head-guard:
+    name: Check this commit is still current
+    needs: [changes]
+    if: needs.changes.outputs.any_service == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      superseded: ${{ steps.guard.outputs.superseded }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with the branch tip
+        id: guard
+        run: ./scripts/staging_deploy_guard.sh
+
   # Build changed services. build-images parses the services string with grep,
   # so trailing commas from skipped services are harmless.
+  #
+  # Gated on the guard as well as the deploy: a superseded run must not even
+  # push its `latest` image, or the older build could overwrite the newer tag
+  # after the newer deploy already ran.
   build:
-    needs: [changes, test]
-    if: needs.changes.outputs.any_service == 'true'
+    needs: [changes, test, staging-head-guard]
+    if: >-
+      needs.changes.outputs.any_service == 'true' &&
+      needs.staging-head-guard.outputs.superseded != 'true'
     # build-images.yml (reusable) requests id-token: write for WIF auth. The
     # repo's default GITHUB_TOKEN permission is read-only, and a reusable call
     # cannot request more than the caller grants — without this block GitHub
@@ -130,8 +181,10 @@ jobs:
 
   # Deploy to staging
   deploy-staging:
-    needs: [changes, build]
-    if: needs.changes.outputs.any_service == 'true'
+    needs: [changes, build, staging-head-guard]
+    if: >-
+      needs.changes.outputs.any_service == 'true' &&
+      needs.staging-head-guard.outputs.superseded != 'true'
     runs-on: ubuntu-latest
     environment: staging
     permissions:
@@ -161,6 +214,23 @@ jobs:
             --region=${{ env.REGION }} \
             --update-labels=environment=staging,commit=${{ github.sha }}
 
+      # The broker is a separate service on the same image (ADR-0014
+      # amendment). Roll it only when Tier 1 has been applied, so the code
+      # change that fixes the broker reaches it without a manual gcloud run.
+      - name: Deploy broker service to staging (when Tier 1 is enabled)
+        if: needs.changes.outputs.api == 'true'
+        run: |
+          set -euo pipefail
+          if gcloud run services describe agentic-kg-broker-staging \
+              --region=${{ env.REGION }} >/dev/null 2>&1; then
+            gcloud run services update agentic-kg-broker-staging \
+              --image=${{ needs.build.outputs.api_image }} \
+              --region=${{ env.REGION }} \
+              --update-labels=environment=staging,commit=${{ github.sha }}
+          else
+            echo "::notice::broker service is not deployed (Tier 1 disabled); skipped"
+          fi
+
       - name: Deploy UI to staging
         if: needs.changes.outputs.ui == 'true'
         run: |
@@ -181,17 +251,21 @@ jobs:
             --region=${{ env.REGION }} \
             --update-labels=environment=staging,commit=${{ github.sha }}
 
-      # The experiment Job is created by Terraform. If the first deploy beats
-      # the Terraform apply, leave it alone: the Job template already points at
-      # :latest, which this build just pushed.
+      # The experiment Job is created by Terraform. Roll it on every deploy,
+      # not only when experiment_runner.py changed: a skipped build leaves the
+      # Job on a `:latest` tag that may not have been rebuilt, and the deploy
+      # should still pin it to the tag this run references. The image build
+      # only runs when its inputs changed, so this is a no-op then.
       - name: Deploy experiment Job to staging
-        if: needs.changes.outputs.experiment == 'true'
         run: |
           if gcloud run jobs describe agentic-kg-experiment-staging --region=${{ env.REGION }} >/dev/null 2>&1; then
             gcloud run jobs update agentic-kg-experiment-staging \
               --image=${{ needs.build.outputs.experiment_image }} \
               --region=${{ env.REGION }} \
               --update-labels=environment=staging,commit=${{ github.sha }}
+            echo "experiment Job image: $(gcloud run jobs describe agentic-kg-experiment-staging \
+              --region=${{ env.REGION }} \
+              --format=json | python3 scripts/format_run_job.py --field image)"
           else
             echo "agentic-kg-experiment-staging not created yet; Terraform owns creation"
           fi
@@ -227,6 +301,221 @@ jobs:
               --update-labels=environment=staging,commit=${{ github.sha }}
           else
             echo "agentic-kg-adviser-staging not present (Terraform nightly_curate_enabled not applied); skipping"
+          fi
+
+      # Prove the configured models still answer before calling the deploy
+      # good. A retired model now fails here with the provider's message
+      # instead of surfacing as a 404 to a user (T57).
+      - name: Deploy LLM model-check Job to staging
+        if: needs.changes.outputs.job == 'true'
+        run: |
+          if gcloud run jobs describe agentic-kg-llm-check-staging \
+              --region=${{ env.REGION }} >/dev/null 2>&1; then
+            gcloud run jobs update agentic-kg-llm-check-staging \
+              --image=${{ needs.build.outputs.job_image }} \
+              --region=${{ env.REGION }} \
+              --update-labels=environment=staging,commit=${{ github.sha }}
+          else
+            echo "agentic-kg-llm-check-staging not present (Terraform not yet applied); skipping"
+          fi
+
+      - name: Check configured LLM models answer
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.job == 'true'
+        run: |
+          set -euo pipefail
+          # Print the failing execution's own log lines. The category of a
+          # failure is only in Cloud Logging; without this the workflow step
+          # says "exited 1" and nothing else. Message fields only, never env.
+          dump_execution_logs() {
+            local job="$1" execution="$2"
+            echo "== logs for execution ${execution} (${job}) =="
+            gcloud logging read \
+              "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\"" \
+              --project="${PROJECT_ID}" --limit=200 --order=desc \
+              --format='value(timestamp,severity,textPayload,jsonPayload.message)' || true
+          }
+          # Prefer the dedicated Terraform-created Job. Until Terraform creates
+          # it, reuse the already-existing ingest Job with an execution-time
+          # args override: same image, same service account, same secrets and
+          # LLM env. `job_runner` treats a first arg of `llm-check` as a
+          # delegate to `agentic-kg llm-check`, so the check uses the exact
+          # client code path and request shape the agents use. No new IAM.
+          JOB="agentic-kg-llm-check-staging"
+          EXECUTE_ARGS=("--region=${{ env.REGION }}" "--wait")
+          if ! gcloud run jobs describe "$JOB" --region=${{ env.REGION }} >/dev/null 2>&1; then
+            JOB="agentic-kg-ingest-staging"
+            if ! gcloud run jobs describe "$JOB" --region=${{ env.REGION }} >/dev/null 2>&1; then
+              echo "::error::neither agentic-kg-llm-check-staging nor agentic-kg-ingest-staging exists; cannot run the LLM model check"
+              exit 1
+            fi
+            EXECUTE_ARGS=("--args=llm-check" "${EXECUTE_ARGS[@]}")
+            echo "::notice::agentic-kg-llm-check-staging not present; running the check through $JOB with an execution-time args override"
+          fi
+          # A failed task makes `execute --wait` exit non-zero. The explicit
+          # status read afterwards is the fallback for gcloud versions that
+          # only report the execution, never the task outcome.
+          EXEC_RC=0
+          if ! gcloud run jobs execute "$JOB" "${EXECUTE_ARGS[@]}"; then
+            EXEC_RC=1
+            echo "::error::LLM model check failed; see the execution logs (keys are never printed)"
+          fi
+          EXECUTION="$(gcloud run jobs executions list --job "$JOB" \
+            --region=${{ env.REGION }} --limit=1 --format='value(name)')"
+          gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format=json || true
+          FAILED="$(gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format='value(status.failedCount)')"
+          if [ "${EXEC_RC}" != "0" ] || [ "${FAILED:-0}" != "0" ]; then
+            dump_execution_logs "$JOB" "$EXECUTION"
+            echo "::error::LLM model check execution ${EXECUTION} failed (failedCount=${FAILED:-unknown})"
+            exit 1
+          fi
+
+      # A real workflow smoke through the same Job-override path the API uses
+      # for asynchronous steps. It needs no browser and no IAP credential: the
+      # Job creates a tagged run against the real Neo4j store, runs ranking to
+      # the select_problem gate, asserts candidates were produced, and cancels
+      # the run. A worker entrypoint/arg/env regression fails the deploy here.
+      - name: Workflow self-check (Job dispatch path)
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.job == 'true'
+        run: |
+          set -euo pipefail
+          # `execute --wait` only says the task exited non-zero; the reason is
+          # in the execution's own logs. Print those (messages only) on failure.
+          dump_execution_logs() {
+            local job="$1" execution="$2"
+            echo "== logs for execution ${execution} (${job}) =="
+            gcloud logging read \
+              "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\"" \
+              --project="${PROJECT_ID}" --limit=200 --order=desc \
+              --format='value(timestamp,severity,textPayload,jsonPayload.message)' || true
+          }
+          JOB="agentic-kg-ingest-staging"
+          if ! gcloud run jobs describe "$JOB" --region=${{ env.REGION }} >/dev/null 2>&1; then
+            echo "::error::$JOB does not exist; cannot run the workflow self-check"
+            exit 1
+          fi
+          # gcloud's --args is a comma-separated list, which becomes the
+          # container args override after the Job's own command. job_runner
+          # forwards a leading `workflow` to the worker entrypoint.
+          EXEC_RC=0
+          if ! gcloud run jobs execute "$JOB" \
+              --args=workflow,selfcheck \
+              --region=${{ env.REGION }} --wait; then
+            EXEC_RC=1
+            echo "::error::workflow self-check failed; see the execution logs"
+          fi
+          EXECUTION="$(gcloud run jobs executions list --job "$JOB" \
+            --region=${{ env.REGION }} --limit=1 --format='value(name)')"
+          FAILED="$(gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format='value(status.failedCount)')"
+          if [ "${EXEC_RC}" != "0" ] || [ "${FAILED:-0}" != "0" ]; then
+            dump_execution_logs "$JOB" "$EXECUTION"
+            echo "::error::workflow self-check execution ${EXECUTION} failed (failedCount=${FAILED:-unknown})"
+            exit 1
+          fi
+
+      # The experiment sandbox runs in a *different* runtime from the API: a
+      # workflow step is executed by this ingest Job. Prove from inside that
+      # Job that it can upload to the experiment bucket, start the experiment
+      # Job, poll it and read the result back. This catches the #169 staging
+      # failure (the worker Job could not reach the API's private GCS endpoint)
+      # at deploy time instead of ten minutes into a run.
+      - name: Experiment sandbox self-check (Job dispatch path)
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.job == 'true'
+        run: |
+          set -euo pipefail
+          dump_execution_logs() {
+            local job="$1" execution="$2"
+            echo "== logs for execution ${execution} (${job}) =="
+            gcloud logging read \
+              "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\"" \
+              --project="${PROJECT_ID}" --limit=200 --order=desc \
+              --format='value(timestamp,severity,textPayload,jsonPayload.message)' || true
+          }
+          dump_experiment_job() {
+            local job="$1" job_json
+            echo "== experiment Job ${job} definition (no env values) =="
+            job_json="$(gcloud run jobs describe "$job" --region=${{ env.REGION }} --project="${PROJECT_ID}" --format=json 2>/dev/null || true)"
+            if [ -n "${job_json}" ]; then
+              printf '%s' "${job_json}" | python3 scripts/format_run_job.py || true
+            else
+              echo "(could not describe experiment Job ${job})"
+            fi
+            local execution
+            execution="$(gcloud run jobs executions list --job "$job" \
+              --region=${{ env.REGION }} --project="${PROJECT_ID}" \
+              --limit=1 --format='value(name)' 2>/dev/null || true)"
+            if [ -n "${execution}" ]; then
+              echo "== experiment Job ${job} latest execution ${execution} =="
+              gcloud run jobs executions describe "$execution" \
+                --region=${{ env.REGION }} --project="${PROJECT_ID}" \
+                --format='yaml(status)' || true
+              gcloud logging read \
+                "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${job}\" AND labels.\"run.googleapis.com/execution_name\"=\"${execution}\"" \
+                --project="${PROJECT_ID}" --limit=100 --order=desc \
+                --format='value(timestamp,severity,textPayload,jsonPayload.message)' || true
+            else
+              echo "no execution found for experiment Job ${job}"
+            fi
+          }
+          API_SERVICE="agentic-kg-api-staging"
+          JOB="agentic-kg-ingest-staging"
+          if ! gcloud run jobs describe "$JOB" --region=${{ env.REGION }} >/dev/null 2>&1; then
+            echo "::error::$JOB does not exist; cannot run the experiment sandbox check"
+            exit 1
+          fi
+          # Terraform owns the experiment coordinates on the API service. Read
+          # them instead of duplicating them here, so this check follows an
+          # apply that changes the bucket, prefix or Job name. The endpoint is
+          # deliberately NOT forwarded: the worker resolves its own.
+          COORDS="$(gcloud run services describe "$API_SERVICE" \
+            --region=${{ env.REGION }} --format=json | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d.get("spec",{}).get("template",{}).get("spec",{}).get("containers",[{}])[0]; env={e["name"]:e.get("value","") for e in (c.get("env") or []) if e.get("name")}; print("\n".join(env.get(k,"") for k in ("EXPERIMENT_BACKEND","EXPERIMENT_GCS_BUCKET","EXPERIMENT_GCS_PREFIX","EXPERIMENT_JOB_NAME")))')"
+          BACKEND="$(printf '%s\n' "$COORDS" | sed -n '1p')"
+          BUCKET="$(printf '%s\n' "$COORDS" | sed -n '2p')"
+          PREFIX="$(printf '%s\n' "$COORDS" | sed -n '3p')"
+          EXP_JOB="$(printf '%s\n' "$COORDS" | sed -n '4p')"
+          if [ "$BACKEND" != "cloudrun_job" ] || [ -z "$BUCKET" ]; then
+            echo "::notice title=Experiment sandbox check skipped::The API is not on the cloudrun_job backend (backend='$BACKEND', bucket='$BUCKET')."
+            exit 0
+          fi
+          EXEC_RC=0
+          if ! gcloud run jobs execute "$JOB" \
+              --args=sandbox-check,--backend="$BACKEND",--bucket="$BUCKET",--prefix="$PREFIX",--job="$EXP_JOB",--project=${{ env.PROJECT_ID }},--region=${{ env.REGION }} \
+              --region=${{ env.REGION }} --wait; then
+            EXEC_RC=1
+            echo "::error::experiment sandbox self-check failed; see the execution logs (the report names connectivity vs permission vs job failure)"
+          fi
+          EXECUTION="$(gcloud run jobs executions list --job "$JOB" \
+            --region=${{ env.REGION }} --limit=1 --format='value(name)')"
+          gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format=json || true
+          FAILED="$(gcloud run jobs executions describe "$EXECUTION" \
+            --region=${{ env.REGION }} --format='value(status.failedCount)')"
+          # The CLI prints a stable one-line JSON verdict. Echo it as the
+          # GitHub error so the category is visible without opening Logging.
+          LOGS="$RUNNER_TEMP/sandbox-check-${EXECUTION}.log"
+          gcloud logging read \
+            "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${JOB}\" AND labels.\"run.googleapis.com/execution_name\"=\"${EXECUTION}\"" \
+            --project="${PROJECT_ID}" --limit=400 --order=desc \
+            --format='value(timestamp,severity,textPayload,jsonPayload.message)' \
+            > "$LOGS" 2>/dev/null || true
+          VERDICT="$(grep -o 'SANDBOX_CHECK_VERDICT .*' "$LOGS" | tail -1 || true)"
+          if [ -n "$VERDICT" ]; then
+            if printf '%s' "$VERDICT" | grep -q '"ok": true'; then
+              echo "::notice title=Experiment sandbox verdict::${VERDICT}"
+            else
+              echo "::error title=Experiment sandbox verdict::${VERDICT}"
+            fi
+          fi
+          if [ "${EXEC_RC}" != "0" ] || [ "${FAILED:-0}" != "0" ]; then
+            cat "$LOGS" || true
+            if [ -z "$VERDICT" ]; then
+              echo "::error::no SANDBOX_CHECK_VERDICT line in execution ${EXECUTION} logs; the check did not reach the report (crash, timeout or image pull failure)"
+            fi
+            dump_experiment_job "$EXP_JOB"
+            echo "::error::experiment sandbox self-check execution ${EXECUTION} failed (failedCount=${FAILED:-unknown})"
+            exit 1
           fi
 
       # Assert Cloud Run actually reports the SHA we just deployed. Logic lives
@@ -270,6 +559,132 @@ jobs:
           if [ "${{ needs.changes.outputs.ui }}" = "true" ]; then
             echo "- **UI:** ${{ steps.urls.outputs.ui_url }}" >> $GITHUB_STEP_SUMMARY
           fi
+
+  # Automated post-deploy browser suite through IAP (T54). It replaces the
+  # human/Claude-in-a-browser pass over docs/testing/staging-test-scripts.md
+  # tracks A1-A4 plus B9. Auth is keyless: this job authenticates with the
+  # existing Workload Identity Federation login (the deploy identity), then
+  # signs a short-lived JWT *as* the dedicated `agentic-kg-e2e-<env>` service
+  # account. IAP accepts that JWT because Terraform grants the account
+  # roles/iap.httpsResourceAccessor on the UI service; the UI proxy forwards the
+  # resulting assertion to the private API.
+  #
+  # Terraform owns that identity. Until the owner applies it, the account does
+  # not exist; this job then posts a notice and passes rather than failing a
+  # deploy for configuration that is not there yet.
+  post-deploy-ui-tests:
+    name: Post-deploy UI tests (IAP)
+    needs: [changes, deploy-staging]
+    if: needs.changes.outputs.any_service == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REGION: us-central1
+      UI_SERVICE: agentic-kg-ui-staging
+      E2E_SERVICE_ACCOUNT: agentic-kg-e2e-staging@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Check the dedicated test identity and resolve the UI URL
+        id: probe
+        run: |
+          set -euo pipefail
+          if ! gcloud iam service-accounts describe "$E2E_SERVICE_ACCOUNT" >/dev/null 2>&1; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Post-deploy UI tests skipped::The dedicated test identity $E2E_SERVICE_ACCOUNT does not exist yet. Apply the Terraform from the PR that adds it (one apply); this job then runs automatically."
+            {
+              echo "## Post-deploy UI tests: skipped"
+              echo ""
+              echo "The dedicated test identity \`$E2E_SERVICE_ACCOUNT\` does not exist yet."
+              echo "Apply the Terraform from the PR that adds it once; the job then runs on every deploy."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          UI_URL="$(gcloud run services describe "$UI_SERVICE" \
+            --region="$REGION" --format='value(status.url)')"
+          if [ -z "$UI_URL" ]; then
+            echo "::error::could not resolve the staging UI URL"
+            exit 1
+          fi
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "ui_url=$UI_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        if: steps.probe.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright and browsers
+        if: steps.probe.outputs.exists == 'true'
+        working-directory: e2e/ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # Mint after the slow install so the token's lifetime is spent on the
+      # suite, not on downloading a browser. The signed JWT is written to the
+      # runner temp directory and never echoed, stored in an output, or logged.
+      - name: Mint the IAP service-account JWT
+        if: steps.probe.outputs.exists == 'true'
+        env:
+          UI_URL: ${{ steps.probe.outputs.ui_url }}
+        run: |
+          set -euo pipefail
+          NOW="$(date +%s)"
+          CLAIM="$RUNNER_TEMP/e2e-iap-claim.json"
+          cat > "$CLAIM" <<EOF
+          {
+            "iss": "$E2E_SERVICE_ACCOUNT",
+            "sub": "$E2E_SERVICE_ACCOUNT",
+            "aud": "${UI_URL}/*",
+            "iat": ${NOW},
+            "exp": $((NOW + 2700))
+          }
+          EOF
+          gcloud iam service-accounts sign-jwt \
+            --iam-account="$E2E_SERVICE_ACCOUNT" \
+            "$CLAIM" "$RUNNER_TEMP/e2e-iap.jwt"
+          rm -f "$CLAIM"
+
+      - name: Run the post-deploy UI suite
+        if: steps.probe.outputs.exists == 'true'
+        working-directory: e2e/ui
+        env:
+          E2E_UI_URL: ${{ steps.probe.outputs.ui_url }}
+        run: |
+          : "${E2E_UI_URL:?E2E_UI_URL was not resolved}"
+          # Read the short-lived JWT from the runner temp file into this
+          # process only. It is never echoed, stored in an output, or committed.
+          E2E_IAP_JWT="$(cat "$RUNNER_TEMP/e2e-iap.jwt")"
+          export E2E_IAP_JWT
+          npm test
+
+      - name: Upload Playwright report and traces
+        if: always() && steps.probe.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: post-deploy-ui-playwright-report
+          path: |
+            e2e/ui/playwright-report
+            e2e/ui/test-results
+          retention-days: 14
+          if-no-files-found: warn
 
   # Run integration tests against staging
   integration-test:

@@ -54,6 +54,12 @@ class ResearchState(TypedDict, total=False):
     proposal: Optional[dict]  # Serialized ContinuationProposal
     proposal_approved: bool
 
+    # --- Experiment tier (ADR-0014), chosen at approve_proposal ---
+    #: ``{tier, models, datasets, budget_usd}`` as approved by the human.
+    experiment_config: Optional[dict]
+    #: The tier the human asked for before availability degraded it.
+    experiment_requested_tier: Optional[int]
+
     # --- Evaluation Agent output ---
     evaluation_result: Optional[dict]  # Serialized EvaluationResult
     evaluation_approved: bool
@@ -65,6 +71,9 @@ class ResearchState(TypedDict, total=False):
     messages: list[dict]  # Log of agent actions
     human_checkpoints: list[dict]  # Serialized HumanCheckpoint records
     errors: list[str]
+    #: Per-call token usage (input/reasoning/output) so budgets can be tuned
+    #: from evidence. Written by ``BaseAgent._record_llm_usage``.
+    llm_usage: list[dict]
 
 
 def create_initial_state(
@@ -95,12 +104,15 @@ def create_initial_state(
         selected_problem_statement=None,
         proposal=None,
         proposal_approved=False,
+        experiment_config=None,
+        experiment_requested_tier=None,
         evaluation_result=None,
         evaluation_approved=False,
         synthesis_report=None,
         messages=[],
         human_checkpoints=[],
         errors=[],
+        llm_usage=[],
     )
 
 

@@ -3,8 +3,10 @@
 ``GET /api/research/cycles`` lists scheduling ticks; ``GET /api/research/gates``
 flattens every workflow currently waiting at a human gate so the Research page
 can show one work queue. ``POST /api/research/gates/{cycle}/{workflow}`` records
-a decision (who/when/note) on the cycle and resumes the workflow through the
-durable checkpoint store.
+a decision (who/when/note) on the cycle, persists it in the durable checkpoint
+store, and starts the following agent step on the workflow Job. It answers 202
+with the cycle while the step runs in the background; when no Job dispatcher is
+configured it runs in-request and answers 202 with the step already finished.
 
 Authentication is the shared :func:`agentic_kg_api.dependencies.current_user`
 dependency (ADR-0012): staging requires a verified IAP assertion and records the
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import logging
 
+from agentic_kg.agents.errors import GateMismatchError, WorkflowConflictError
 from agentic_kg.agents.gate_agreement import GATE_NAMES
 from agentic_kg.knowledge_graph.models.research_cycle import (
     AgentRecommendation,
@@ -208,6 +211,7 @@ def list_pending_gates(
 @router.post(
     "/gates/{cycle_id}/{workflow_run_id}",
     response_model=ResearchCycleResponse,
+    status_code=202,
 )
 async def decide_gate(
     cycle_id: str,
@@ -235,6 +239,20 @@ async def decide_gate(
         raise HTTPException(
             status_code=404,
             detail=f"Cycle or workflow not found: {cycle_id}/{workflow_run_id}",
+        )
+    except GateMismatchError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": str(exc),
+                "requested_gate": exc.requested_gate,
+                "pending_gate": exc.pending_gate,
+            },
+        )
+    except WorkflowConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": str(exc), "run_id": exc.run_id},
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))

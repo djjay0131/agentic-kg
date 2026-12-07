@@ -33,6 +33,15 @@ deploy_service_account_email = "gh-deploy@vt-gcp-00042.iam.gserviceaccount.com"
 kgis_kgcs_enabled   = true
 canonical_namespace = "staging"
 
+# LLM configuration surface. These are the only place a model id is chosen;
+# the API service and every LLM-calling Job read them from Terraform. See
+# packages/core/src/agentic_kg/llm_config.py and the provider docs linked there.
+llm_provider          = "openai"
+llm_model             = "gpt-6.2-sol"
+llm_reasoning_effort  = "medium"
+llm_max_output_tokens = 16384
+embedding_model       = "text-embedding-3-small"
+
 # ADR-0010: research agents stay on the legacy graph on staging by default.
 # Flip to "canonical" once the canonical Problem read and review queue are
 # trusted; the agents never write canonical state directly.
@@ -60,6 +69,15 @@ experiment_gcs_prefix  = "staging"
 experiment_job_memory  = "2Gi"
 experiment_job_cpu     = "1"
 experiment_job_timeout = 300
+
+# Real experiment tiers (ADR-0014 amendment). Both are OFF here: this PR is
+# disabled-by-default scaffolding. Enable Tier 1 in one reviewed apply (it
+# creates the internal broker, its identity, scoped secret/network grants and
+# the private *.run.app DNS zone), then follow
+# docs/operations/enable-real-experiments-runbook.md. Tier 2 also needs the
+# curated-datasets bucket and a longer experiment_job_timeout.
+experiment_tier1_enabled = false
+experiment_tier2_enabled = false
 
 # Nightly pipeline (nightly-pipeline P1, ADR-0008). Enabled for staging only;
 # creates the runs bucket, the nightly SA, the nightly Cloud Run Job, the

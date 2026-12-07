@@ -8,7 +8,7 @@ nav_order: 6
 
 **Applies to:** the GitHub Actions workflows for the staging stack in GCP
 project `vt-gcp-00042`. Decision record:
-[ADR-0014](https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0014-split-staging-deploy-approvals.md).
+[ADR-0015](https://github.com/djjay0131/agentic-kg/blob/master/llm/governance/adr/0015-split-staging-deploy-approvals.md).
 
 ## Two staging environments
 
@@ -30,10 +30,13 @@ gate for changes to infrastructure, IAM, secrets and live credentials.
 | `roll-vendor-keys.yml` | `roll` | `staging-infra` | yes — rolls consumers onto a new vendor key |
 | `rotate-api-key.yml` | `rotate` | `staging-infra` | yes — generates and rolls the API key |
 | `rotate-neo4j-password.yml` | `rotate` | `staging-infra` | yes — generates and rolls the Neo4j password |
+| `rotate-experiment-broker-token.yml` | `rotate` | `staging-infra` | yes — generates and rolls the experiment broker signing key |
 | `deploy-master.yml` | `deploy-staging` | `staging` | no — image + labels only |
+| `deploy-master.yml` | `post-deploy-ui-tests` | `staging` | no — read-only UI suite through IAP |
 | `deploy-branch.yml` | `deploy` | `inputs.environment` (`staging` or `dev`) | no — image + labels |
 | `nightly-run.yml` | `run` | `staging` | no — dispatches the nightly workflow |
 | `gcp-diagnose.yml` | `diagnose` | `staging` | no — read-only |
+| `ui-tests.yml` | `ui-tests` | `staging` | no — read-only UI suite through IAP |
 | `deploy-tag.yml` | `deploy-production` | `production` | yes — production release |
 
 The Terraform `workflow_dispatch` input named `environment` is **not** the

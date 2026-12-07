@@ -14,6 +14,7 @@ from agentic_kg.agents.schemas import (
     CheckpointDecision,
     CheckpointType,
     HumanCheckpoint,
+    WorkflowStatus,
 )
 from agentic_kg.agents.state import ResearchState, add_checkpoint
 
@@ -85,19 +86,29 @@ def _apply_problem_selection(
 ) -> ResearchState:
     """Apply problem selection decision."""
     if decision == CheckpointDecision.REJECT:
-        return {**state, "selected_problem_id": None}
+        return {
+            **state,
+            "selected_problem_id": None,
+            "status": WorkflowStatus.REJECTED.value,
+        }
 
+    ranked = state.get("ranked_problems", [])
     if edited_data and "problem_id" in edited_data:
         problem_id = edited_data["problem_id"]
-        statement = edited_data.get("statement", "")
     else:
         # Default: select the top-ranked problem
-        ranked = state.get("ranked_problems", [])
-        if ranked:
-            problem_id = ranked[0].get("problem_id")
-            statement = ranked[0].get("rationale", "")
-        else:
+        if not ranked:
             return {**state, "selected_problem_id": None}
+        problem_id = ranked[0].get("problem_id")
+
+    # The statement is display data; the rationale is not a problem statement.
+    statement = edited_data.get("statement", "") if edited_data else ""
+    if not statement:
+        match = next(
+            (item for item in ranked if item.get("problem_id") == problem_id), None
+        )
+        if match is not None:
+            statement = match.get("statement") or match.get("rationale", "")
 
     return {
         **state,
@@ -113,15 +124,52 @@ def _apply_proposal_decision(
 ) -> ResearchState:
     """Apply proposal approval decision."""
     if decision == CheckpointDecision.REJECT:
-        return {**state, "proposal_approved": False}
+        return {
+            **state,
+            "proposal_approved": False,
+            "status": WorkflowStatus.REJECTED.value,
+        }
+
+    experiment = _experiment_config(edited_data)
 
     if decision == CheckpointDecision.EDIT and edited_data:
-        # Merge edits into the existing proposal
+        # Merge edits into the existing proposal. The experiment tier is
+        # workflow state, not part of the proposal text, so it is pulled out.
         proposal = dict(state.get("proposal") or {})
-        proposal.update(edited_data)
-        return {**state, "proposal": proposal, "proposal_approved": True}
+        proposal.update(
+            {
+                key: value
+                for key, value in edited_data.items()
+                if key != "experiment"
+            }
+        )
+        update = {"proposal": proposal, "proposal_approved": True}
 
-    return {**state, "proposal_approved": True}
+        if experiment is not None:
+            update["experiment_config"] = experiment
+            update["experiment_requested_tier"] = int(experiment.get("tier") or 0)
+        return {**state, **update}
+
+    update = {"proposal_approved": True}
+    if experiment is not None:
+        update["experiment_config"] = experiment
+        update["experiment_requested_tier"] = int(experiment.get("tier") or 0)
+    return {**state, **update}
+
+
+def _experiment_config(edited_data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The tier/budget block a human approved, if the gate sent one."""
+    if not edited_data:
+        return None
+    nested = edited_data.get("experiment")
+    if isinstance(nested, dict):
+        return dict(nested)
+    if any(
+        key in edited_data
+        for key in ("tier", "experiment_tier", "budget_usd", "models", "datasets")
+    ):
+        return dict(edited_data)
+    return None
 
 
 def _apply_evaluation_review(
@@ -131,6 +179,10 @@ def _apply_evaluation_review(
 ) -> ResearchState:
     """Apply evaluation review decision."""
     if decision == CheckpointDecision.REJECT:
-        return {**state, "evaluation_approved": False}
+        return {
+            **state,
+            "evaluation_approved": False,
+            "status": WorkflowStatus.REJECTED.value,
+        }
 
     return {**state, "evaluation_approved": True}

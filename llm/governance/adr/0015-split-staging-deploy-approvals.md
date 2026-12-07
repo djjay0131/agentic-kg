@@ -1,9 +1,9 @@
 ---
-title: "ADR-0014: Gate infrastructure and key rotation, not routine staging deploys"
+title: "ADR-0015: Gate infrastructure and key rotation, not routine staging deploys"
 nav_exclude: true
 ---
 
-# ADR-0014: Gate infrastructure and key rotation, not routine staging deploys
+# ADR-0015: Gate infrastructure and key rotation, not routine staging deploys
 
 Status: Proposed
 Date: 2026-11-27
@@ -46,6 +46,7 @@ proceed on green CI while infrastructure and secret changes stay gated.
    | `roll-vendor-keys.yml` | `roll` | rolls Cloud Run onto a new vendor key version |
    | `rotate-api-key.yml` | `rotate` | generates, rolls and verifies the API key |
    | `rotate-neo4j-password.yml` | `rotate` | generates, rolls and verifies the Neo4j password |
+   | `rotate-experiment-broker-token.yml` | `rotate` | generates and rolls the experiment broker's signing key (ADR-0014) |
 
    `terraform.yml`'s read-only `plan` job stays ungated, so PR plans run
    automatically.
@@ -55,9 +56,11 @@ proceed on green CI while infrastructure and secret changes stay gated.
    | Workflow | Job | Environment |
    |---|---|---|
    | `deploy-master.yml` | `deploy-staging` | `staging` |
+   | `deploy-master.yml` | `post-deploy-ui-tests` | `staging` |
    | `deploy-branch.yml` | `deploy` | the dispatched `inputs.environment` (`staging` or `dev`) |
    | `nightly-run.yml` | `run` | `staging` |
    | `gcp-diagnose.yml` | `diagnose` | `staging` |
+   | `ui-tests.yml` | `ui-tests` | `staging` |
    | `deploy-tag.yml` | `deploy-production` | `production` |
 
 4. **The Terraform `workflow_dispatch` input named `environment` is not the

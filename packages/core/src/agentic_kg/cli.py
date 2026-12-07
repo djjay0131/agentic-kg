@@ -876,6 +876,118 @@ def build_parser() -> argparse.ArgumentParser:
         "-v", "--verbose", action="store_true", help="Enable verbose logging",
     )
 
+    # llm-check command: prove the configured models answer before deploying.
+    llm_check_cmd = subparsers.add_parser(
+        "llm-check",
+        help="Make one tiny real call per configured model; exit non-zero on failure",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Reads LLM_PROVIDER, LLM_MODEL, LLM_MAX_OUTPUT_TOKENS and "
+            "EMBEDDING_MODEL (the same surface the app uses), makes one "
+            "structured chat call, one bounded ranking-batch call, one "
+            "evaluation code-generation call and one embedding call, and exits "
+            "non-zero with the provider's message. Keys are never printed."
+        ),
+    )
+    llm_check_cmd.add_argument(
+        "--provider", default=None, help="Override LLM_PROVIDER.",
+    )
+    llm_check_cmd.add_argument(
+        "--model", default=None, help="Override LLM_MODEL.",
+    )
+    llm_check_cmd.add_argument(
+        "--embedding-model", default=None, help="Override EMBEDDING_MODEL.",
+    )
+    llm_check_cmd.add_argument(
+        "--skip-embedding", action="store_true",
+        help="Do not check the embedding model.",
+    )
+    llm_check_cmd.add_argument(
+        "--skip-ranking", action="store_true",
+        help="Do not run the ranking-batch truncation probe.",
+    )
+    llm_check_cmd.add_argument(
+        "--skip-codegen", action="store_true",
+        help="Do not run the evaluation code-generation probe.",
+    )
+    llm_check_cmd.add_argument(
+        "--json", dest="json_output", action="store_true",
+        help="Print the check results as JSON.",
+    )
+    llm_check_cmd.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable verbose logging",
+    )
+
+    # sandbox-check command: prove the experiment sandbox works from this
+    # process (run in deploy via the ingest Job's execution-time args override).
+    sandbox_check_cmd = subparsers.add_parser(
+        "sandbox-check",
+        help="Upload, run and read back a tiny experiment; exit non-zero on failure",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Resolve the sandbox coordinates for this runtime, upload a tiny "
+            "script to the experiment bucket, execute the experiment Cloud Run "
+            "Job on it, poll, read the result back and clean up. A failure is "
+            "reported as connectivity, permission, not_found, job_timeout or "
+            "job_failed so a broken worker Job fails the deploy, not a run."
+        ),
+    )
+    sandbox_check_cmd.add_argument(
+        "--backend", default=None,
+        help="Override EXPERIMENT_BACKEND (default: env; docker is skipped).",
+    )
+    sandbox_check_cmd.add_argument(
+        "--bucket", default=None, help="Override EXPERIMENT_GCS_BUCKET.",
+    )
+    sandbox_check_cmd.add_argument(
+        "--prefix", default=None, help="Override EXPERIMENT_GCS_PREFIX.",
+    )
+    sandbox_check_cmd.add_argument(
+        "--job", default=None, help="Override EXPERIMENT_JOB_NAME.",
+    )
+    sandbox_check_cmd.add_argument(
+        "--project", default=None, help="Override GCP_PROJECT.",
+    )
+    sandbox_check_cmd.add_argument(
+        "--region", default=None, help="Override GCP_REGION.",
+    )
+    sandbox_check_cmd.add_argument(
+        "--timeout", type=int, default=None,
+        help="Per-run budget in seconds (default: SANDBOX_TIMEOUT).",
+    )
+    sandbox_check_cmd.add_argument(
+        "--json", dest="json_output", action="store_true",
+        help="Print the check report as JSON.",
+    )
+    sandbox_check_cmd.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable verbose logging",
+    )
+
+    # workflow command: run one asynchronous step (used by the Cloud Run Job).
+    workflow_cmd = subparsers.add_parser(
+        "workflow",
+        help="Advance one workflow run to its next gate (Job entrypoint)",
+        description=(
+            "Read the durable checkpoint and run metadata for a workflow run, "
+            "then advance it to its next human gate or terminal state. The API "
+            "starts this on the job image after a gate decision."
+        ),
+    )
+    workflow_cmd.add_argument(
+        "phase",
+        choices=["start", "resume", "advance", "selfcheck"],
+        help=(
+            "start a new run, resume a decided gate, just advance, or run the "
+            "deploy self-check"
+        ),
+    )
+    workflow_cmd.add_argument(
+        "run_id", nargs="?", default="", help="Workflow run id (not used by selfcheck)"
+    )
+    workflow_cmd.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable verbose logging",
+    )
+
     return parser
 
 
@@ -1668,6 +1780,224 @@ def run_autonomy(args) -> None:
     print("Promotion is a human edit of the versioned policy file in a PR.")
 
 
+def run_workflow(args) -> None:
+    """Advance one workflow run (the asynchronous Job entrypoint)."""
+    from agentic_kg.agents.workflow_job import (
+        run_selfcheck_sync,
+        run_sync,
+    )
+
+    if args.phase == "selfcheck":
+        raise SystemExit(run_selfcheck_sync())
+    raise SystemExit(run_sync(args.phase, args.run_id))
+
+
+def run_llm_check(args) -> None:
+    """Prove the configured models answer; fail the process if they do not."""
+    from agentic_kg.extraction.llm_check import (
+        LLMCheckError,
+        results_as_dicts,
+        run_llm_check_sync,
+    )
+
+    try:
+        results = run_llm_check_sync(
+            provider=args.provider,
+            model=args.model,
+            embedding_model=args.embedding_model,
+            check_embedding=not args.skip_embedding,
+            check_ranking=not args.skip_ranking,
+            check_code_generation=not args.skip_codegen,
+        )
+    except LLMCheckError as exc:
+        print(f"LLM check failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+    if args.json_output:
+        print(json.dumps(results_as_dicts(results), indent=2, sort_keys=True))
+        return
+    for result in results:
+        print(f"OK  {result.kind}: {result.provider} / {result.model}")
+
+
+def run_sandbox_check(args) -> None:
+    """Prove this process can use the experiment sandbox end to end.
+
+    Invoked by ``deploy-master`` through the ingest Job's execution-time args
+    override. Uses the *worker's* runtime configuration, so it exercises the
+    same endpoint resolution and identity a real evaluation step uses.
+
+    Every exit path prints one ``SANDBOX_CHECK_VERDICT {...}`` line as the last
+    stdout line. #172's timeout path printed only the human message, so the
+    deploy step reported "no SANDBOX_CHECK_VERDICT line" even though the check
+    had reached its report.
+    """
+    import logging
+
+    from agentic_kg.agents.config import SandboxConfig
+    from agentic_kg.agents.sandbox import run_sandbox_check as _run_check
+
+    # The poll loop issues ~160 GETs; at INFO each becomes its own log line and
+    # buries the verdict and the diagnosis.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    config = SandboxConfig()
+    if args.backend is not None:
+        config.backend = args.backend
+    if args.bucket is not None:
+        config.gcs_bucket = args.bucket
+    if args.prefix is not None:
+        config.gcs_prefix = args.prefix
+    if args.job is not None:
+        config.job_name = args.job
+    if args.project is not None:
+        config.project_id = args.project
+    if args.region is not None:
+        config.region = args.region
+
+    def emit_verdict(
+        payload: dict,
+        *,
+        details: list[str] | None = None,
+        error: str | None = None,
+    ) -> None:
+        for line in details or []:
+            print(line)
+        if error:
+            print(error, file=sys.stderr)
+        print(
+            "SANDBOX_CHECK_VERDICT " + json.dumps(payload, sort_keys=True),
+            flush=True,
+        )
+
+    backend = (config.backend or "docker").strip().lower()
+    if backend not in {"cloudrun_job", "cloudrun-job", "cloudrun"}:
+        message = (
+            f"sandbox-check skipped: EXPERIMENT_BACKEND={config.backend!r} is "
+            "not the cloudrun_job backend"
+        )
+        emit_verdict(
+            {"ok": True, "category": "skipped", "message": message},
+            details=[message],
+        )
+        return
+
+    if not config.project_id:
+        try:
+            import google.auth
+
+            _, detected = google.auth.default()
+            config.project_id = detected or ""
+        except Exception:  # noqa: BLE001 - a missing project is reported below
+            config.project_id = ""
+    if not config.project_id:
+        message = "no GCP project (set GCP_PROJECT or pass --project)"
+        emit_verdict(
+            {"ok": False, "category": "error", "message": message},
+            error=f"sandbox-check failed: {message}",
+        )
+        raise SystemExit(1)
+    if not config.gcs_bucket:
+        message = "EXPERIMENT_GCS_BUCKET is not configured (pass --bucket)"
+        emit_verdict(
+            {"ok": False, "category": "error", "message": message},
+            error=f"sandbox-check failed: {message}",
+        )
+        raise SystemExit(1)
+
+    try:
+        report = _run_check(config, timeout_s=args.timeout)
+    except Exception as exc:  # noqa: BLE001 - the verdict is the contract
+        message = (
+            "sandbox-check crashed before it could report: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        emit_verdict(
+            {
+                "ok": False,
+                "category": "error",
+                "message": message,
+                "endpoint": config.gcs_endpoint or "",
+                "job": config.job_name or "",
+            },
+            error=message,
+        )
+        raise SystemExit(1)
+
+    # A single machine-readable line the deploy step greps from the execution
+    # logs and echoes as a GitHub ``::error::``/``::notice::``. It is
+    # intentionally stable, compact and on one line: the full stdout/stderr is
+    # already in the execution logs.
+    verdict = {
+        key: value
+        for key, value in report.as_dict().items()
+        if key not in {"stdout", "stderr"}
+    }
+
+    # Tier 1/2 probes (ADR-0014). Each is skipped with a notice until its
+    # infrastructure exists, so deploy is never green on a capability it did not
+    # exercise. A configured-but-broken tier fails the check.
+    tier_failures: list[str] = []
+    try:
+        from agentic_kg.agents.sandbox import (
+            run_tier1_check,
+            run_tier2_check,
+        )
+
+        tier_reports = {
+            "tier1": run_tier1_check(config),
+            "tier2": run_tier2_check(config),
+        }
+    except Exception as exc:  # noqa: BLE001 - a probe must not crash the check
+        tier_reports = {}
+        tier_failures.append(
+            f"tier probes crashed: {type(exc).__name__}: {exc}"
+        )
+    if tier_reports:
+        verdict["tiers"] = {
+            name: item.as_dict() for name, item in tier_reports.items()
+        }
+        for name, item in tier_reports.items():
+            if not item.ok and not item.skipped:
+                tier_failures.append(f"{name}: [{item.category}] {item.message}")
+
+    details: list[str] = []
+    if args.json_output:
+        details.append(json.dumps(report.as_dict(), indent=2, sort_keys=True))
+    else:
+        endpoint = report.endpoint + (
+            " (fallback)" if report.used_fallback else ""
+        )
+        details.extend(
+            [
+                f"sandbox-check endpoint: {endpoint}",
+                f"sandbox-check job: {report.job}",
+                f"sandbox-check result_uri: {report.result_uri}",
+                f"sandbox-check cleanup: {report.cleanup}",
+            ]
+        )
+    error = None
+    if not report.ok:
+        error = f"sandbox-check failed [{report.category}]: {report.message}"
+    else:
+        details.append(
+            "sandbox-check OK: upload, experiment Job execution, poll and "
+            "read-back succeeded"
+        )
+    for name, item in tier_reports.items():
+        if item.skipped:
+            details.append(f"sandbox-check {name} skipped: {item.message}")
+        elif item.ok:
+            details.append(f"sandbox-check {name} OK: {item.message}")
+    if tier_failures:
+        extra = "; ".join(tier_failures)
+        error = f"{error}; {extra}" if error else f"sandbox-check failed: {extra}"
+    emit_verdict(verdict, details=details, error=error)
+    if not report.ok or tier_failures:
+        raise SystemExit(1)
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     """CLI entry point."""
     parser = build_parser()
@@ -1712,6 +2042,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         run_migrate(args)
     elif args.command == "autonomy":
         run_autonomy(args)
+    elif args.command == "llm-check":
+        run_llm_check(args)
+    elif args.command == "sandbox-check":
+        run_sandbox_check(args)
+    elif args.command == "workflow":
+        run_workflow(args)
     elif args.command == "extract":
         # Build pipeline config
         config = PipelineConfig(

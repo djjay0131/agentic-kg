@@ -8,10 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
 from agentic_kg.agents.evaluation import EvaluationAgent
 from agentic_kg.agents.sandbox import SandboxResult
-from agentic_kg.agents.schemas import ContinuationProposal, EvaluationResult
+from agentic_kg.agents.schemas import (
+    WorkflowStatus,
+)
 
 
 class TestEvaluationAgent:
@@ -54,6 +55,25 @@ class TestEvaluationAgent:
         assert result["evaluation_approved"] is False
 
     @pytest.mark.asyncio
+    async def test_run_resolves_the_selected_problem_not_the_proposal_slug(
+        self, agent, mock_llm, mock_repo, state_with_proposal
+    ):
+        """The evaluation context comes from ``selected_problem_id``."""
+        state = {
+            **state_with_proposal,
+            "proposal": {
+                **state_with_proposal["proposal"],
+                "problem_id": "llm-hallucination-knowledge-graphs",
+            },
+        }
+        mock_llm.extract.return_value = SimpleNamespace(content="print('hello')")
+
+        result = await agent.run(state)
+
+        assert mock_repo.get_problem.call_args.args[0] == "prob-1"
+        assert result["evaluation_result"]["proposal_id"] == "prob-1"
+
+    @pytest.mark.asyncio
     async def test_run_no_proposal(self, agent, initial_state):
         """Run returns error when no proposal exists."""
         result = await agent.run(initial_state)
@@ -76,6 +96,30 @@ class TestEvaluationAgent:
         assert result["evaluation_result"]["verdict"] == "inconclusive"
 
     @pytest.mark.asyncio
+    async def test_backend_that_cannot_start_is_a_reviewable_result(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal
+    ):
+        """A missing backend must not fail the run before review_evaluation.
+
+        It is an infrastructure failure, not a scientific verdict, so the gate
+        can offer a retry instead of claiming the proposal is not viable.
+        """
+        mock_sandbox.execute.side_effect = RuntimeError("EXPERIMENT_GCS_BUCKET is required")
+        mock_llm.extract.return_value = SimpleNamespace(content="print('hello')")
+
+        result = await agent.run(state_with_proposal)
+
+        assert result["status"] != WorkflowStatus.FAILED.value
+        evaluation = result["evaluation_result"]
+        assert evaluation["execution_success"] is False
+        assert evaluation["verdict"] == "infrastructure_failed"
+        assert evaluation["failure_kind"] == "infrastructure"
+        assert evaluation["failure_category"] == "error"
+        assert evaluation["retryable"] is True
+        assert evaluation["feasibility_score"] == 0.0
+        assert any("retry evaluation" in item.lower() for item in evaluation["limitations"])
+
+    @pytest.mark.asyncio
     async def test_run_sandbox_timeout(self, agent, mock_llm, mock_sandbox, state_with_proposal):
         """Handles sandbox timeout."""
         mock_sandbox.execute.return_value = SandboxResult(
@@ -93,7 +137,9 @@ class TestEvaluationAgent:
         assert result["evaluation_result"]["feasibility_score"] == 0.1
 
     @pytest.mark.asyncio
-    async def test_run_strips_markdown_code_fences(self, agent, mock_llm, mock_sandbox, state_with_proposal):
+    async def test_run_strips_markdown_code_fences(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal
+    ):
         """Code extraction strips markdown fences."""
         mock_llm.extract.return_value = SimpleNamespace(
             content="```python\nprint('hello')\n```"
@@ -114,6 +160,62 @@ class TestEvaluationAgent:
         result = await agent.run(state_with_proposal)
 
         assert any("LLM error" in e for e in result["errors"])
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_word_in_a_metric_does_not_crash_the_run(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal
+    ):
+        """The exact b1a39d65 payload: ``{"accuracy": "inconclusive"}``."""
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": "inconclusive"}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('x')")
+
+        result = await agent.run(state_with_proposal)
+
+        assert result["status"] != WorkflowStatus.FAILED.value
+        evaluation = result["evaluation_result"]
+        assert evaluation["execution_success"] is True
+        assert evaluation["failure_kind"] != "interpretation"
+        metric = next(
+            m for m in evaluation["metrics_results"] if m["name"] == "accuracy"
+        )
+        assert metric["value"] is None
+        assert "non-numeric" in metric["notes"]
+
+    @pytest.mark.asyncio
+    async def test_unexpected_interpretation_error_is_reviewable(
+        self, agent, mock_llm, mock_sandbox, state_with_proposal, monkeypatch
+    ):
+        """Any post-execution error becomes an ``interpretation`` failure."""
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": 0.9}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('x')")
+
+        async def explode(*args, **kwargs):
+            raise TypeError("unexpected parser shape")
+
+        monkeypatch.setattr(agent, "_interpret_results", explode)
+
+        result = await agent.run(state_with_proposal)
+
+        assert result["status"] != WorkflowStatus.FAILED.value
+        evaluation = result["evaluation_result"]
+        assert evaluation["failure_kind"] == "interpretation"
+        assert evaluation["failure_category"] == "interpretation"
+        assert evaluation["retryable"] is True
+        assert evaluation["execution_output"] == '{"metrics": {"accuracy": 0.9}}'
+        assert any(
+            "could not interpret" in item.lower()
+            for item in evaluation["limitations"]
+        )
 
     def test_sandbox_lazy_init(self, mock_llm, mock_repo):
         """Sandbox is lazily initialized if not provided."""
@@ -141,8 +243,37 @@ class TestInterpretResults:
         )
 
     @pytest.mark.asyncio
-    async def test_metrics_with_improvement(self, agent, mock_llm, mock_sandbox, mock_problem):
-        """Metrics with improvement over baseline yield 'promising'."""
+    async def test_metrics_with_improvement(self, mock_llm, mock_repo, mock_sandbox, mock_problem):
+        """A Tier 1 run with a real modelled call may be 'promising'.
+
+        ADR-0014 caps a Tier 0 simulation at ``inconclusive``; this test grants
+        Tier 1 and injects the worker-side usage reader so the result is real
+        evidence. A separate test pins the Tier 0 cap.
+        """
+        from agentic_kg.agents.config import SandboxConfig
+
+        class _UsageClient:
+            def usage(self, token: str) -> dict:
+                return {
+                    "requests": 1,
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cost_usd": 0.001,
+                    "models": ["gpt-6.2-sol"],
+                    "caps": {},
+                }
+
+        config = SandboxConfig()
+        config.broker_url = "http://broker.test"
+        config.broker_token_secret = "test-secret"
+        config.allowed_models = ["gpt-6.2-sol", "text-embedding-3-small"]
+        agent = EvaluationAgent(
+            llm_client=mock_llm,
+            repository=mock_repo,
+            sandbox=mock_sandbox,
+            sandbox_config=config,
+            broker_client=_UsageClient(),
+        )
         # Add a metric baseline to the problem
         metric = SimpleNamespace(name="accuracy", baseline_value=0.85, description="")
         mock_problem.metrics = [metric]
@@ -173,6 +304,11 @@ class TestInterpretResults:
                 "rationale": "",
             },
             "proposal_approved": True,
+            "experiment_config": {
+                "tier": 1,
+                "models": ["gpt-6.2-sol", "text-embedding-3-small"],
+                "budget_usd": 0.1,
+            },
         }
 
         result = await agent.run(state)
@@ -182,3 +318,49 @@ class TestInterpretResults:
         assert eval_result["feasibility_score"] == 0.8
         assert len(eval_result["metrics_results"]) == 1
         assert eval_result["metrics_results"][0]["improvement"] is not None
+        assert eval_result["experiment"]["tier"] == 1
+        assert eval_result["experiment"]["real_evidence"] is True
+
+    @pytest.mark.asyncio
+    async def test_tier0_simulation_is_capped_at_inconclusive(
+        self, agent, mock_llm, mock_sandbox, mock_problem
+    ):
+        """ADR-0014: a Tier 0 simulation can never be 'promising'."""
+        metric = SimpleNamespace(name="accuracy", baseline_value=0.85, description="")
+        mock_problem.metrics = [metric]
+        mock_problem.datasets = []
+        mock_sandbox.execute.return_value = SandboxResult(
+            success=True,
+            stdout='{"metrics": {"accuracy": 0.91}}',
+            stderr="",
+            exit_code=0,
+        )
+        mock_llm.extract.return_value = SimpleNamespace(content="print('test')")
+
+        from agentic_kg.agents.state import create_initial_state
+
+        state = create_initial_state()
+        state = {
+            **state,
+            "selected_problem_id": "prob-1",
+            "proposal": {
+                "problem_id": "prob-1",
+                "title": "Test Proposal Title",
+                "methodology": "A methodology that is long enough here.",
+                "expected_outcome": "Better results expected",
+                "experimental_steps": [],
+                "required_resources": [],
+                "metrics_to_evaluate": [],
+                "confidence": 0.5,
+                "rationale": "",
+            },
+            "proposal_approved": True,
+            "experiment_config": {"tier": 0, "budget_usd": 0.0},
+        }
+
+        result = await agent.run(state)
+        eval_result = result["evaluation_result"]
+        assert eval_result["verdict"] == "inconclusive"
+        assert eval_result["experiment"]["tier"] == 0
+        assert eval_result["experiment"]["real_evidence"] is False
+        assert eval_result["experiment"]["tier_label"] == "simulation only"

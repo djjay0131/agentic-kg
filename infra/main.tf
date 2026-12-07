@@ -12,6 +12,9 @@ resource "google_project_service" "apis" {
     "iam.googleapis.com",
     # Human sign-in (ADR-0012): IAP directly on the UI Cloud Run service.
     "iap.googleapis.com",
+    # Private DNS zone so the experiment VPC resolves *.run.app to the Private
+    # Google Access VIP it is already allowed to reach (ADR-0014 amendment).
+    "dns.googleapis.com",
     # Nightly pipeline (ADR-0008): Cloud Workflows orchestrates the nightly Job
     # and Cloud Scheduler triggers it at 02:30 America/New_York.
     "workflows.googleapis.com",
@@ -178,6 +181,17 @@ locals {
   semantic_scholar_api_key_secret_id = "SEMANTIC_SCHOLAR_API_KEY${var.env == "prod" ? "_PROD" : ""}"
   api_key_secret_id                  = "API_KEY${var.env == "prod" ? "_PROD" : ""}"
 
+  # The one LLM configuration surface. Every container that calls a model (or
+  # embeds text) gets these three values, so no source file carries a default
+  # model id that can silently drift from production.
+  llm_env = {
+    LLM_PROVIDER          = var.llm_provider
+    LLM_MODEL             = var.llm_model
+    LLM_REASONING_EFFORT  = var.llm_reasoning_effort
+    LLM_MAX_OUTPUT_TOKENS = tostring(var.llm_max_output_tokens)
+    EMBEDDING_MODEL       = var.embedding_model
+  }
+
   # Referenced by both services' env, so it must not depend on either resource
   # (the API -> UI -> API dependency would be a cycle).
   ui_service_name = "agentic-kg-ui-${var.env}"
@@ -193,6 +207,42 @@ locals {
   # never a credential. The API treats it as "auth not configured" and returns
   # 503 on gated routes until the rotation Job installs a real version.
   api_key_placeholder = "unset-seed-not-an-api-key"
+
+  # Experiment tier 1/2 enablement (ADR-0014 amendment). One flag per tier,
+  # false by default. Flipping tier1 creates the broker service, its identity,
+  # its scoped secret/network grants and the private DNS zone; tier2 also
+  # creates the curated-datasets wiring. Nothing else in the stack changes.
+  experiment_tier1_enabled = var.experiment_tier1_enabled
+  experiment_tier2_enabled = var.experiment_tier1_enabled && var.experiment_tier2_enabled
+  experiment_broker_name   = "agentic-kg-broker-${var.env}"
+  # The Cloud Run URL is deterministic for v2:
+  # https://SERVICE-PROJECT_NUMBER.REGION.run.app. We compute it rather than
+  # read the resource's own `uri`, which would be a self-reference cycle when
+  # the service needs its own audience. An explicit var still overrides it.
+  experiment_broker_url = (
+    var.experiment_broker_url != ""
+    ? var.experiment_broker_url
+    : "https://${local.experiment_broker_name}-${data.google_project.current.number}.${var.region}.run.app"
+  )
+  experiment_broker_audience = (
+    var.experiment_broker_audience != ""
+    ? var.experiment_broker_audience
+    : local.experiment_broker_url
+  )
+  # Fail closed to the two machine identities that already hold the signing
+  # secret: the experiment sandbox (chat/embed) and the default compute
+  # identity that runs the workflow/ingest Job (authoritative usage read and the
+  # deploy sandbox-check probe). An owner may add more. The broker still
+  # requires a valid run token and enforces the caps, so this does not let
+  # either identity spend outside an approved run.
+  experiment_broker_allowed_callers = (
+    var.experiment_broker_allowed_callers != ""
+    ? var.experiment_broker_allowed_callers
+    : join(",", compact([
+      coalesce(one(google_service_account.experiment[*].email), ""),
+      "${data.google_project.current.number}-compute@developer.gserviceaccount.com",
+    ]))
+  )
 }
 
 # =============================================================================
@@ -327,6 +377,34 @@ resource "google_secret_manager_secret_version" "api_key_seed" {
   }
 }
 
+# Broker run-token signing key (ADR-0014). Terraform owns the CONTAINER and a
+# PUBLIC placeholder seed only; a generated version is installed by the owner /
+# automated rotation and never enters state. The broker treats the placeholder
+# as "not configured", so a public seed cannot sign a real token.
+resource "google_secret_manager_secret" "experiment_broker_token" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = var.experiment_broker_token_secret_id
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "experiment_broker_token_seed" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret          = google_secret_manager_secret.experiment_broker_token[0].id
+  secret_data     = "unset-seed-not-a-signing-key"
+  deletion_policy = "ABANDON"
+
+  lifecycle {
+    ignore_changes = [secret_data, enabled]
+  }
+}
+
 # =============================================================================
 # IAM — Cloud Run service account can read secrets
 # =============================================================================
@@ -439,6 +517,14 @@ resource "google_cloud_run_v2_service" "api" {
         }
       }
 
+      dynamic "env" {
+        for_each = local.llm_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
       # R-3 gated endpoints (spec C5). Public read endpoints stay public; the
       # dependency fails closed (503) while this holds the placeholder seed.
       env {
@@ -522,6 +608,99 @@ resource "google_cloud_run_v2_service" "api" {
           name  = "EXPERIMENT_JOB_NAME"
           value = google_cloud_run_v2_job.experiment[0].name
         }
+      }
+
+      # Experiment tiers (ADR-0014). The API/worker mints a short-lived run
+      # token with the signing secret; the sandbox never receives the secret.
+      dynamic "env" {
+        for_each = local.experiment_tier1_enabled ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_URL"
+          value = local.experiment_broker_url
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_tier1_enabled ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_AUDIENCE"
+          value = local.experiment_broker_audience
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_tier1_enabled ? [1] : []
+        content {
+          name = "EXPERIMENT_BROKER_TOKEN_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.experiment_broker_token[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_allowed_models != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_ALLOWED_MODELS"
+          value = var.experiment_allowed_models
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_tier1_enabled ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_ALLOWED_CALLERS"
+          value = local.experiment_broker_allowed_callers
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_DATASETS_BUCKET"
+          value = var.experiment_datasets_bucket
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_DATASETS_PREFIX"
+          value = var.experiment_datasets_prefix
+        }
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_REQUESTS"
+        value = tostring(var.experiment_cap_max_requests)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_INPUT_TOKENS"
+        value = tostring(var.experiment_cap_max_input_tokens)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_OUTPUT_TOKENS"
+        value = tostring(var.experiment_cap_max_output_tokens)
+      }
+
+      env {
+        name  = "EXPERIMENT_MAX_USD"
+        value = tostring(var.experiment_cap_max_usd)
+      }
+
+      env {
+        name  = "EXPERIMENT_WALL_CLOCK_SECONDS"
+        value = tostring(var.experiment_cap_wall_clock_seconds)
+      }
+
+      env {
+        name  = "EXPERIMENT_RUN_TOKEN_TTL_SECONDS"
+        value = tostring(var.experiment_broker_token_ttl_seconds)
       }
 
       env {
@@ -804,6 +983,100 @@ resource "google_cloud_run_v2_job" "ingest" {
           }
         }
 
+        dynamic "env" {
+          for_each = local.llm_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+
+        # Experiment tiers (ADR-0014): the worker mints a run token for the
+        # sandbox. The signing secret stays in this identity; the sandbox does
+        # not receive it.
+        dynamic "env" {
+          for_each = local.experiment_tier1_enabled ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_URL"
+            value = local.experiment_broker_url
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier1_enabled ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_AUDIENCE"
+            value = local.experiment_broker_audience
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier1_enabled ? [1] : []
+          content {
+            name = "EXPERIMENT_BROKER_TOKEN_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = google_secret_manager_secret.experiment_broker_token[0].secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_allowed_models != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_ALLOWED_MODELS"
+            value = var.experiment_allowed_models
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_BUCKET"
+            value = var.experiment_datasets_bucket
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_PREFIX"
+            value = var.experiment_datasets_prefix
+          }
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_REQUESTS"
+          value = tostring(var.experiment_cap_max_requests)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_INPUT_TOKENS"
+          value = tostring(var.experiment_cap_max_input_tokens)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_OUTPUT_TOKENS"
+          value = tostring(var.experiment_cap_max_output_tokens)
+        }
+
+        env {
+          name  = "EXPERIMENT_MAX_USD"
+          value = tostring(var.experiment_cap_max_usd)
+        }
+
+        env {
+          name  = "EXPERIMENT_WALL_CLOCK_SECONDS"
+          value = tostring(var.experiment_cap_wall_clock_seconds)
+        }
+
+        env {
+          name  = "EXPERIMENT_RUN_TOKEN_TTL_SECONDS"
+          value = tostring(var.experiment_broker_token_ttl_seconds)
+        }
+
         # Nightly-pipeline P0-4: live Semantic Scholar calls from the Job were
         # unauthenticated and hit the shared anonymous rate-limit pool. The
         # value is added in Secret Manager by the owner (ADR-0007); Terraform
@@ -997,6 +1270,40 @@ resource "google_storage_bucket_iam_member" "experiment_api_objects" {
   }
 }
 
+# Curated, read-only datasets for Tier 2 (ADR-0014). The experiment SA may read
+# only the datasets prefix. Tiny fixtures are bundled in the image; larger
+# subsets live here and are downloaded with the runtime identity.
+resource "google_storage_bucket" "experiment_datasets" {
+  count = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" && var.experiment_bucket != "" ? 1 : 0
+
+  name                        = var.experiment_datasets_bucket
+  location                    = var.region
+  storage_class               = "STANDARD"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_iam_member.deploy_storage_admin,
+  ]
+}
+
+resource "google_storage_bucket_iam_member" "experiment_dataset_reader" {
+  count = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" && var.experiment_bucket != "" ? 1 : 0
+
+  bucket = google_storage_bucket.experiment_datasets[0].name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.experiment[0].email}"
+
+  condition {
+    title = "datasets-prefix-only"
+    expression = (
+      "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.experiment_datasets[0].name}/objects/${var.experiment_datasets_prefix}/\")"
+    )
+  }
+}
+
 resource "google_compute_network" "experiments" {
   count = var.experiment_bucket != "" ? 1 : 0
 
@@ -1062,6 +1369,28 @@ resource "google_compute_firewall" "experiment_allow_google_apis" {
   destination_ranges = ["199.36.153.4/30", "199.36.153.8/30"]
 }
 
+# Optional private-service-connect path, kept for a future deployment that
+# front-ends the broker with a PSC endpoint. The chosen Tier 1 path (ADR-0014
+# amendment) does NOT use this: the Job reaches the broker's *.run.app URL over
+# the Private Google Access VIP already allowed above, resolved by the private
+# DNS zone below. `experiment_broker_cidr` empty creates no rule; Tier 1 still
+# works over PGA. Use this only if a PSC endpoint is introduced.
+resource "google_compute_firewall" "experiment_allow_broker" {
+  count = var.experiment_bucket != "" && var.experiment_broker_cidr != "" ? 1 : 0
+
+  name      = "agentic-kg-experiment-allow-broker-${var.env}"
+  network   = google_compute_network.experiments[0].name
+  direction = "EGRESS"
+  priority  = 110
+
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
+  }
+
+  destination_ranges = [var.experiment_broker_cidr]
+}
+
 resource "google_cloud_run_v2_job" "experiment" {
   count = var.experiment_bucket != "" ? 1 : 0
 
@@ -1102,6 +1431,63 @@ resource "google_cloud_run_v2_job" "experiment" {
         env {
           name  = "EXPERIMENT_GCS_ENDPOINT"
           value = "https://private.googleapis.com"
+        }
+
+        # Tier 1/2 coordinates (ADR-0014). The sandbox receives a per-run token
+        # from the worker, never the signing secret or a provider key.
+        env {
+          name  = "EXPERIMENT_DATASETS_DIR"
+          value = "/app/datasets"
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier1_enabled ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_URL"
+            value = local.experiment_broker_url
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier1_enabled ? [1] : []
+          content {
+            name  = "EXPERIMENT_BROKER_AUDIENCE"
+            value = local.experiment_broker_audience
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.experiment_allowed_models != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_ALLOWED_MODELS"
+            value = var.experiment_allowed_models
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_BUCKET"
+            value = var.experiment_datasets_bucket
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.experiment_tier2_enabled && var.experiment_datasets_bucket != "" ? [1] : []
+          content {
+            name  = "EXPERIMENT_DATASETS_PREFIX"
+            value = var.experiment_datasets_prefix
+          }
+        }
+
+        env {
+          name  = "EXPERIMENT_TIER2_TIMEOUT_SECONDS"
+          value = tostring(var.experiment_tier2_timeout_seconds)
+        }
+
+        env {
+          name  = "EXPERIMENT_TIER2_MEMORY"
+          value = var.experiment_tier2_memory
         }
       }
 
@@ -1159,6 +1545,303 @@ resource "google_cloud_run_v2_job_iam_member" "api_can_invoke_experiment" {
 }
 
 # =============================================================================
+# Experiment broker — a dedicated, internal-only Cloud Run service (ADR-0014
+# amendment). Same image as the API, only `agentic_kg_api.broker_app:app`
+# mounted. The experiment VPC reaches it over Private Google Access; the
+# experiment service account is the only invoker, so no other workload (and no
+# person) can call it. The provider key and signing secret live on this
+# service's identity, not on the user-facing API.
+# =============================================================================
+resource "google_service_account" "experiment_broker" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  account_id   = "agentic-kg-broker-${var.env}"
+  display_name = "Agentic KG experiment broker (${var.env})"
+
+  depends_on = [google_project_iam_member.deploy_service_account_admin]
+}
+
+# The broker reads the signing secret to verify run tokens, the provider keys to
+# forward an allow-listed call, and the Neo4j credential only to write the
+# durable ledger. Nothing else.
+resource "google_secret_manager_secret_iam_member" "experiment_broker_token_secret" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.experiment_broker_token[0].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "experiment_broker_openai" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = "OPENAI_API_KEY"
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "experiment_broker_anthropic" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = "ANTHROPIC_API_KEY"
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "experiment_broker_neo4j_uri" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.neo4j_uri.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "experiment_broker_neo4j_password" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.neo4j_password.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+# Direct VPC egress to the private Neo4j for the ledger. Subnet-scoped, never
+# project-wide.
+resource "google_compute_subnetwork_iam_member" "experiment_broker_network_user" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  subnetwork = data.google_compute_subnetwork.neo4j.id
+  region     = var.region
+  role       = "roles/compute.networkUser"
+  member     = "serviceAccount:${google_service_account.experiment_broker[0].email}"
+}
+
+resource "google_cloud_run_v2_service" "experiment_broker" {
+  count    = local.experiment_tier1_enabled ? 1 : 0
+  name     = local.experiment_broker_name
+  location = var.region
+
+  # Internal only: reachable from the project's VPC networks (the experiment
+  # VPC) through Private Google Access, never from the public internet.
+  ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+
+  template {
+    service_account = google_service_account.experiment_broker[0].email
+
+    scaling {
+      min_instance_count = var.experiment_broker_min_instances
+      max_instance_count = var.experiment_broker_max_instances
+    }
+
+    vpc_access {
+      network_interfaces {
+        network    = var.network
+        subnetwork = data.google_compute_subnetwork.neo4j.id
+      }
+      egress = var.neo4j_vpc_egress
+    }
+
+    containers {
+      image   = "${var.region}-docker.pkg.dev/${var.project_id}/agentic-kg/api:latest"
+      command = ["uvicorn"]
+      args    = ["agentic_kg_api.broker_app:app", "--host", "0.0.0.0", "--port", "8000"]
+
+      ports {
+        container_port = 8000
+      }
+
+      resources {
+        limits = {
+          memory = var.experiment_broker_memory
+          cpu    = var.experiment_broker_cpu
+        }
+      }
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+
+      env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+
+      env {
+        name  = "KGCS_CANONICAL_NAMESPACE"
+        value = var.canonical_namespace
+      }
+
+      # The broker is machine-only: never allow the dev/test caller escape
+      # hatch, so every call must present a verifiable Google ID token.
+      env {
+        name  = "AUTH_MODE"
+        value = "iap"
+      }
+
+      # The broker verifies the caller's Google ID token against this audience.
+      # It is the service's own deterministic URL; the worker and the sandbox
+      # present an ID token minted for it.
+      env {
+        name  = "EXPERIMENT_BROKER_AUDIENCE"
+        value = local.experiment_broker_audience
+      }
+
+      env {
+        name = "EXPERIMENT_BROKER_TOKEN_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.experiment_broker_token[0].secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name  = "EXPERIMENT_BROKER_TOKEN_SECRET_ID"
+        value = google_secret_manager_secret.experiment_broker_token[0].secret_id
+      }
+
+      dynamic "env" {
+        for_each = local.experiment_broker_allowed_callers != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_BROKER_ALLOWED_CALLERS"
+          value = local.experiment_broker_allowed_callers
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.experiment_allowed_models != "" ? [1] : []
+        content {
+          name  = "EXPERIMENT_ALLOWED_MODELS"
+          value = var.experiment_allowed_models
+        }
+      }
+
+      env {
+        name = "OPENAI_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = "OPENAI_API_KEY"
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "ANTHROPIC_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = "ANTHROPIC_API_KEY"
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "NEO4J_URI"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.neo4j_uri.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "NEO4J_PASSWORD"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.neo4j_password.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].containers[0].image,
+      template[0].labels,
+      template[0].annotations,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_secret_manager_secret_version.experiment_broker_token_seed,
+    google_secret_manager_secret_iam_member.experiment_broker_token_secret,
+    google_secret_manager_secret_iam_member.experiment_broker_openai,
+    google_secret_manager_secret_iam_member.experiment_broker_anthropic,
+    google_secret_manager_secret_iam_member.experiment_broker_neo4j_uri,
+    google_secret_manager_secret_iam_member.experiment_broker_neo4j_password,
+    google_compute_subnetwork_iam_member.experiment_broker_network_user,
+  ]
+}
+
+# Only two machine identities may invoke the broker: the experiment sandbox
+# (chat/embed) and the workflow/ingest identity (usage read + deploy probe).
+# There is no allUsers member and no IAP: this is a machine-only surface.
+resource "google_cloud_run_v2_service_iam_member" "experiment_broker_invoker" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" ? 1 : 0
+
+  name     = google_cloud_run_v2_service.experiment_broker[0].name
+  location = var.region
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.experiment[0].email}"
+}
+
+# The worker (default compute identity, shared by the API and the ingest Job)
+# mints the token and reads the authoritative usage, and the deploy
+# `sandbox-check` runs in the ingest Job. It already holds the signing secret;
+# the run token is what limits spend.
+resource "google_cloud_run_v2_service_iam_member" "experiment_broker_worker_invoker" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name     = google_cloud_run_v2_service.experiment_broker[0].name
+  location = var.region
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+}
+
+# The experiment VPC already allows the Private Google Access VIPs. Resolve
+# *.run.app to that VIP here so the Job reaches the broker without opening a
+# public route; IAM (above) is what limits it to this one service.
+resource "google_dns_managed_zone" "experiment_run_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" ? 1 : 0
+
+  name        = "agentic-kg-experiments-run-app-${var.env}"
+  dns_name    = "${var.region}.run.app."
+  visibility  = "private"
+  description = "Resolve *.<region>.run.app to Private Google Access for the experiment VPC (ADR-0014)."
+
+  private_visibility_config {
+    networks {
+      network_url = google_compute_network.experiments[0].id
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_dns_record_set" "experiment_run_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" ? 1 : 0
+
+  name         = "*.${var.region}.run.app."
+  managed_zone = google_dns_managed_zone.experiment_run_app[0].name
+  type         = "CNAME"
+  ttl          = 300
+  rrdatas      = ["private.googleapis.com."]
+}
+
+# =============================================================================
 # Human sign-in — IAP directly on the UI Cloud Run service (ADR-0012)
 # =============================================================================
 # IAP is enabled with the provider's first-class `iap_enabled` field on the UI
@@ -1205,6 +1888,51 @@ resource "google_service_account" "ui" {
   display_name = "Agentic KG UI (${var.env})"
 
   depends_on = [google_project_iam_member.deploy_service_account_admin]
+}
+
+# Post-deploy browser-suite identity (T54). The suite runs in GitHub Actions
+# with no stored key: the deploy identity signs a short-lived service-account
+# JWT for this account (IAP's documented programmatic path), and IAP accepts it
+# because the account is an httpsResourceAccessor on the UI service. It is
+# deliberately separate from `app_allowed_members`, which is for humans.
+resource "google_service_account" "e2e" {
+  count = var.app_iap_enabled ? 1 : 0
+
+  account_id   = "agentic-kg-e2e-${var.env}"
+  display_name = "Agentic KG post-deploy UI tests (${var.env})"
+  description  = "T54: service identity for the automated post-deploy browser suite; IAP access only."
+
+  depends_on = [google_project_iam_member.deploy_service_account_admin]
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "iap_web_e2e" {
+  provider = google-beta
+  count    = var.app_iap_enabled ? 1 : 0
+
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.ui.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "serviceAccount:${one(google_service_account.e2e[*].email)}"
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_service_identity.iap,
+  ]
+}
+
+# The workflow authenticates as the deploy identity, then calls the IAM
+# Credentials API to sign a JWT as the e2e account. `serviceAccountTokenCreator`
+# is the documented role for `signJwt`; scoped to this one account, never the
+# project.
+resource "google_service_account_iam_member" "deployer_acts_as_e2e" {
+  count = (
+    var.app_iap_enabled && var.deploy_service_account_email != "" ? 1 : 0
+  )
+
+  service_account_id = one(google_service_account.e2e[*].name)
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${var.deploy_service_account_email}"
 }
 
 # =============================================================================
@@ -1558,6 +2286,90 @@ resource "google_cloud_run_v2_job" "rotate_api_key" {
   ]
 }
 
+# Broker run-token signing-key rotation (ADR-0014). Same ADR-0007 rule 2 shape
+# as API_KEY: a dedicated identity with *only* secretVersionAdder generates and
+# stores the key inside GCP. The value never enters state or a workflow.
+resource "google_service_account" "broker_token_rotator" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  account_id   = "broker-token-rotator-${var.env}"
+  display_name = "Experiment broker token rotation (${var.env})"
+  description  = "ADR-0014: generates the run-token signing key inside GCP; never exposed."
+
+  depends_on = [google_project_iam_member.deploy_service_account_admin]
+}
+
+resource "google_secret_manager_secret_iam_member" "broker_token_rotator_version_adder" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.experiment_broker_token[0].id
+  role      = "roles/secretmanager.secretVersionAdder"
+  member    = "serviceAccount:${google_service_account.broker_token_rotator[0].email}"
+}
+
+resource "google_service_account_iam_member" "deployer_acts_as_broker_token_rotator" {
+  count = local.experiment_tier1_enabled && var.deploy_service_account_email != "" ? 1 : 0
+
+  service_account_id = google_service_account.broker_token_rotator[0].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${var.deploy_service_account_email}"
+}
+
+resource "google_cloud_run_v2_job" "rotate_broker_token" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name     = "agentic-kg-rotate-broker-token-${var.env}"
+  location = var.region
+
+  template {
+    template {
+      service_account = google_service_account.broker_token_rotator[0].email
+
+      containers {
+        image = "${var.region}-docker.pkg.dev/${var.project_id}/agentic-kg/job:latest"
+        command = [
+          "python", "-m", "agentic_kg.rotate_broker_token_gcp",
+        ]
+
+        resources {
+          limits = {
+            memory = "512Mi"
+            cpu    = "1"
+          }
+        }
+
+        env {
+          name  = "GOOGLE_CLOUD_PROJECT"
+          value = var.project_id
+        }
+        env {
+          name  = "EXPERIMENT_BROKER_TOKEN_SECRET_ID"
+          value = google_secret_manager_secret.experiment_broker_token[0].secret_id
+        }
+      }
+
+      timeout     = "300s"
+      max_retries = 0
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].template[0].containers[0].image,
+      template[0].labels,
+      template[0].annotations,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_service_account.broker_token_rotator,
+    google_secret_manager_secret_iam_member.broker_token_rotator_version_adder,
+  ]
+}
+
 # Effect verification (ADR-0007 rule 5). Runs as the API's runtime identity so
 # it can read the secret, reads the key in-process, calls
 # GET /api/auth/check, and prints only pass/fail.
@@ -1616,6 +2428,97 @@ resource "google_cloud_run_v2_job" "check_api_key" {
     google_cloud_run_v2_service.api,
     google_project_iam_member.secret_accessor,
     google_secret_manager_secret_version.api_key_seed,
+  ]
+}
+
+# =============================================================================
+# LLM model check Job
+# =============================================================================
+# Runs `agentic-kg llm-check`: one tiny real structured call per configured
+# model. deploy-master executes it after rolling the services, and the nightly
+# Job runs the same check before ingest, so a retired model fails the
+# deploy/run with the provider's message instead of 404-ing for a user. It
+# reads the same secrets as the API; it never prints them.
+resource "google_cloud_run_v2_job" "llm_check" {
+  name     = "agentic-kg-llm-check-${var.env}"
+  location = var.region
+
+  template {
+    parallelism = 1
+    task_count  = 1
+
+    template {
+      service_account = "${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+
+      containers {
+        image   = "${var.region}-docker.pkg.dev/${var.project_id}/agentic-kg/job:latest"
+        command = ["python", "-m", "agentic_kg.cli", "llm-check"]
+
+        resources {
+          limits = {
+            memory = "512Mi"
+            cpu    = "1"
+          }
+        }
+
+        env {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = "OPENAI_API_KEY"
+              version = "latest"
+            }
+          }
+        }
+
+        env {
+          name = "ANTHROPIC_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = "ANTHROPIC_API_KEY"
+              version = "latest"
+            }
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.llm_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+      }
+
+      # Private ranges go through the VPC; public provider APIs use managed
+      # egress, exactly like the ingest Job.
+      vpc_access {
+        network_interfaces {
+          network    = var.network
+          subnetwork = data.google_compute_subnetwork.neo4j.id
+        }
+        egress = var.neo4j_vpc_egress
+      }
+
+      timeout     = "300s"
+      max_retries = 0
+    }
+  }
+
+  # Image and deploy-stamped labels/annotations are owned by deploy-master.
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].template[0].containers[0].image,
+      template[0].labels,
+      template[0].annotations,
+    ]
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_iam_member.secret_accessor,
   ]
 }
 
@@ -2047,6 +2950,14 @@ resource "google_cloud_run_v2_job" "nightly" {
           }
         }
 
+        dynamic "env" {
+          for_each = local.llm_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+
         env {
           name = "SEMANTIC_SCHOLAR_API_KEY"
           value_source {
@@ -2279,6 +3190,14 @@ resource "google_cloud_run_v2_job" "adviser" {
           }
         }
 
+        dynamic "env" {
+          for_each = local.llm_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+
         env {
           name  = "NIGHTLY_LEDGER_DIR"
           value = var.ingest_ledger_dir
@@ -2486,6 +3405,14 @@ resource "google_cloud_run_v2_job" "research_cycle" {
               secret  = "ANTHROPIC_API_KEY"
               version = "latest"
             }
+          }
+        }
+
+        dynamic "env" {
+          for_each = local.llm_env
+          content {
+            name  = env.key
+            value = env.value
           }
         }
 

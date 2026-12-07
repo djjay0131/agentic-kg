@@ -1,0 +1,5 @@
+{"head": "William Shakespeare", "relation": "wrote", "tail": "Hamlet"}
+{"head": "Paris", "relation": "capital_of", "tail": "France"}
+{"head": "Mars", "relation": "instance_of", "tail": "planet"}
+{"head": "Au", "relation": "chemical_symbol_for", "tail": "gold"}
+{"head": "Leonardo da Vinci", "relation": "painted", "tail": "Mona Lisa"}

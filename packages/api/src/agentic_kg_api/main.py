@@ -77,6 +77,13 @@ async def lifespan(app: FastAPI):
             repo, namespace=os.getenv("KGCS_CANONICAL_NAMESPACE", "canon")
         )
         graph_source = os.getenv("AGENT_GRAPH_SOURCE", "legacy")
+        # Gate decisions and workflow start run the next agent step on the
+        # existing Job image when its coordinates are present; otherwise they
+        # fall back to the historical in-request path. See agents/dispatch.py
+        # for the one IAM grant the Job path needs.
+        from agentic_kg.agents.dispatch import build_dispatcher
+
+        dispatcher = build_dispatcher()
         runner = WorkflowRunner(
             llm_client=llm_client,
             repository=repo,
@@ -85,8 +92,14 @@ async def lifespan(app: FastAPI):
             checkpointer=checkpointer,
             graph_source=graph_source,
             output_store=get_agent_outputs(repo),
+            dispatcher=dispatcher,
         )
         agents.set_workflow_runner(runner)
+        # Close runs a previous process left ``running`` with no resumable
+        # checkpoint; a human gate is still resumable and is left alone.
+        stale = await runner.reconcile_stale_runs()
+        if stale:
+            logger.warning("marked %d stale workflow run(s) failed", len(stale))
         setup_event_bridge()
         logger.info("WorkflowRunner initialized successfully")
     except Exception as e:
@@ -161,6 +174,8 @@ app.include_router(search.router)
 app.include_router(extract.router)
 app.include_router(graph.router)
 app.include_router(agents.router)
+# The experiment broker is its own service (agentic_kg_api.broker_app,
+# ADR-0014 amendment); it is deliberately not mounted on the user-facing API.
 app.include_router(reviews.router)
 app.include_router(review.router)
 app.include_router(research.router)

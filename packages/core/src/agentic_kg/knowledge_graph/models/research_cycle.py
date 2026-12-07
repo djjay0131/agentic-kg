@@ -90,6 +90,9 @@ class CycleBudget(BaseModel):
 
     max_llm_usd: float = 0.0
     est_llm_usd: float = 0.0
+    #: Actual brokered experiment spend (ADR-0014), counted against
+    #: ``max_llm_usd`` alongside the per-workflow estimate.
+    experiment_usd: float = 0.0
     max_experiments: int = 0
     experiments: int = 0
     max_wall_seconds: int = 0
@@ -97,7 +100,7 @@ class CycleBudget(BaseModel):
     stopped_by_budget: bool = False
 
 
-RecommendationAction = Literal["approve", "reject", "edit"]
+RecommendationAction = Literal["approve", "reject", "edit", "retry"]
 HumanDecision = Literal["approve", "reject", "edit"]
 
 
@@ -167,6 +170,8 @@ class CycleWorkflow(BaseModel):
     gate_decisions: list[GateDecision] = Field(default_factory=list)
     #: The recommendation for ``pending_gate``, produced before the decision.
     pending_recommendation: Optional[AgentRecommendation] = None
+    #: Actual brokered experiment spend reported by this workflow's evaluation.
+    experiment_usd: float = 0.0
     error: Optional[str] = None
 
     def gate(self, name: str) -> Optional[GateDecision]:

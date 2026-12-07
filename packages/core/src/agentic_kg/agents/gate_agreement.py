@@ -157,21 +157,66 @@ def build_recommendation(
             if isinstance(provenance, dict) and "abstained" in provenance
             else None
         )
-        action = "approve" if verdict == "promising" else "reject"
-        rationale = f"evaluation verdict {verdict or 'unknown'}"
+        failure_kind = str(evaluation.get("failure_kind") or "").lower()
+        failure_category = str(evaluation.get("failure_category") or "")
+        experiment = evaluation.get("experiment")
+        if not isinstance(experiment, dict):
+            experiment = {}
+        tier = int(experiment.get("tier") or 0)
+        tier_label = str(experiment.get("tier_label") or "simulation only")
+        real_evidence = bool(experiment.get("real_evidence"))
+        # ADR-0014: a simulation must never produce a positive recommendation.
+        # The agent caps the verdict too; this is the second, independent guard
+        # for states written before the cap existed.
+        if tier == 0 and verdict == "promising":
+            verdict = "inconclusive"
+        if failure_kind == "infrastructure":
+            # The experiment never ran, so there is no scientific verdict to
+            # approve or reject. The honest recommendation is to retry the
+            # evaluation from the already-approved proposal.
+            action = "retry"
+            category = f" [{failure_category}]" if failure_category else ""
+            rationale = f"experiment infrastructure failed{category}; retry evaluation"
+        elif failure_kind == "interpretation":
+            # The experiment may have run, but its output could not be turned
+            # into a trustworthy result. It is neither a scientific verdict nor
+            # an infrastructure failure: the human may retry or reject.
+            action = "retry"
+            rationale = (
+                "experiment output could not be interpreted; retry or reject"
+            )
+        else:
+            action = "approve" if verdict == "promising" else "reject"
+            rationale = f"evaluation verdict {verdict or 'unknown'}"
+            if tier == 0:
+                rationale += " (Tier 0 simulation only)"
+            elif real_evidence:
+                rationale += " (real evidence: brokered models/data)"
+            else:
+                rationale += " (no real model/data call observed)"
         if abstained is True:
             rationale += "; provenance envelope abstained"
-        limitations = evaluation.get("limitations") or []
-        if limitations:
-            rationale += f"; limitations: {str(limitations[0])[:160]}"
+        # The full limitation text is rendered under LIMITATIONS by the review
+        # gate. Keeping it out of the one-line recommendation stops a long
+        # infrastructure error from being cut mid-sentence ("... exceeded
+        # with") in the gate header.
         return AgentRecommendation(
             action=action,
             rationale=rationale,
             confidence=confidence,
             details={
                 "verdict": verdict,
+                "failure_kind": failure_kind,
+                "failure_category": failure_category,
+                "retryable": bool(evaluation.get("retryable")),
                 "execution_success": evaluation.get("execution_success"),
                 "feasibility_score": confidence,
+                "tier": tier,
+                "tier_label": tier_label,
+                "real_evidence": real_evidence,
+                "models_used": list(experiment.get("models_used") or []),
+                "datasets_used": list(experiment.get("datasets_used") or []),
+                "usage": experiment.get("usage"),
             },
             provenance_abstained=abstained,
             produced_at=produced_at,
@@ -200,6 +245,10 @@ def recommendation_agrees(
     """Whether the human's action matched the agent's recommendation."""
     action = normalize_human_action(human_decision)
     if recommendation is None or action is None:
+        return None
+    # A retry recommendation has no approve/reject counterpart: an infrastructure
+    # failure is not a scientific verdict, so it is not agreement evidence.
+    if recommendation.action == "retry":
         return None
     return recommendation.action == action
 

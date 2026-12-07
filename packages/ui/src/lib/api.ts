@@ -294,14 +294,70 @@ export interface WorkflowStatus {
   current_step: string;
   created_at: string;
   updated_at: string;
+  step_started_at?: string;
+  lease_until?: string;
+  tag?: string;
   total_steps: number;
   completed_steps: number;
+  error?: string;
+  execution_mode?: string;
+  dispatch_result?: string;
+  job_execution?: string;
+  dispatch_error?: string;
+  dispatched_at?: string;
+  worker_started_at?: string;
+  heartbeat_at?: string;
+}
+
+export interface WorkflowRecommendation {
+  action: string;
+  rationale: string;
+  confidence: number | null;
+  details: Record<string, unknown>;
+  provenance_abstained: boolean | null;
+  produced_at: string;
+}
+
+export interface ExperimentTierOption {
+  tier: number;
+  label: string;
+  available: boolean;
+  reason: string;
+  default_budget_usd: number;
+  max_requests: number;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  wall_clock_seconds: number;
+  memory: string;
+  models: string[];
+  datasets: string[];
+}
+
+export interface ExperimentDatasetOption {
+  name: string;
+  task: string;
+  version: string;
+  licence: string;
+  bundled: boolean;
+}
+
+export interface ExperimentOptions {
+  default_tier: number;
+  tiers: ExperimentTierOption[];
+  models: string[];
+  datasets: ExperimentDatasetOption[];
+  server_max_usd: number;
 }
 
 export interface WorkflowState {
   run_id: string;
   status: string;
   current_step: string;
+  created_at?: string;
+  updated_at?: string;
+  step_started_at?: string;
+  topic_filter?: string | null;
+  tag?: string | null;
   ranked_problems: Record<string, unknown>[];
   selected_problem_id: string | null;
   proposal: Record<string, unknown> | null;
@@ -309,6 +365,18 @@ export interface WorkflowState {
   synthesis_report: Record<string, unknown> | null;
   messages: { agent: string; content: string; timestamp: string }[];
   errors: string[];
+  pending_gate?: string | null;
+  gate_recommendation?: WorkflowRecommendation | null;
+  experiment_config?: Record<string, unknown> | null;
+  experiment_options?: ExperimentOptions | null;
+  lease_until?: string;
+  execution_mode?: string;
+  dispatch_result?: string;
+  job_execution?: string;
+  dispatch_error?: string;
+  dispatched_at?: string;
+  worker_started_at?: string;
+  heartbeat_at?: string;
 }
 
 export interface StartWorkflowResponse {
@@ -442,7 +510,12 @@ async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> 
 
   if (!res.ok) {
     const error = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(error.detail || 'API request failed');
+    const detail = error?.detail;
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : detail?.message || (detail ? JSON.stringify(detail) : '');
+    throw new Error(message || res.statusText || 'API request failed');
   }
 
   return res.json();
@@ -633,7 +706,13 @@ export const api = {
       body: JSON.stringify(params || {}),
     }),
 
-  listWorkflows: () => fetchAPI<WorkflowStatus[]>('/api/agents/workflows'),
+  listWorkflows: (params?: { include_tagged?: boolean; tag?: string }) => {
+    const query = new URLSearchParams();
+    if (params?.include_tagged) query.set('include_tagged', 'true');
+    if (params?.tag) query.set('tag', params.tag);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return fetchAPI<WorkflowStatus[]>(`/api/agents/workflows${suffix}`);
+  },
 
   getWorkflow: (runId: string) => fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}`),
 
@@ -641,6 +720,11 @@ export const api = {
     fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}/checkpoints/${checkpointType}`, {
       method: 'POST',
       body: JSON.stringify({ decision, feedback: feedback || '', edited_data: editedData }),
+    }),
+
+  retryEvaluation: (runId: string) =>
+    fetchAPI<WorkflowState>(`/api/agents/workflows/${runId}/evaluation/retry`, {
+      method: 'POST',
     }),
 
   cancelWorkflow: (runId: string) =>

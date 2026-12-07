@@ -128,6 +128,14 @@ def test_review_evaluation_recommendation_records_abstention():
                 "verdict": "promising",
                 "feasibility_score": 0.7,
                 "provenance": {"abstained": False},
+                # ADR-0014: a grounded recommendation must be real evidence;
+                # a Tier 0 simulation is capped at inconclusive.
+                "experiment": {
+                    "tier": 1,
+                    "tier_label": "real models (brokered)",
+                    "real_evidence": True,
+                    "usage": {"requests": 1},
+                },
             }
         },
     )
@@ -155,6 +163,80 @@ def test_review_evaluation_recommendation_records_abstention():
         {"evaluation_result": {"provenance": {"abstained": False}}}
     ) is True
     assert evaluation_provenance_allows_auto({"evaluation_result": {}}) is False
+
+
+def test_review_evaluation_recommendation_keeps_limitation_text_out_of_the_line():
+    """The full limitation text belongs under LIMITATIONS, not the header.
+
+    It used to be appended to the one-line rationale and cut at 160 chars, so
+    a long infrastructure error ended mid-sentence in the gate header.
+    """
+    limitation = (
+        "Execution error: RetryError: Timeout of 120.0s exceeded, last "
+        "exception: HTTPSConnectionPool(host='private.googleapis.com', "
+        "port=443): Max retries exceeded with url: /upload/storage/v1/b/"
+        "vt-gcp-00042-agentic-kg-experiments"
+    )
+    recommendation = build_recommendation(
+        "review_evaluation",
+        {
+            "evaluation_result": {
+                "verdict": "inconclusive",
+                "feasibility_score": 0.3,
+                "limitations": [limitation],
+            }
+        },
+    )
+
+    assert recommendation is not None
+    assert recommendation.rationale.startswith("evaluation verdict inconclusive")
+    assert "Max retries" not in recommendation.rationale
+
+
+def test_review_evaluation_infrastructure_failure_recommends_retry():
+    """An infrastructure failure must not read as a scientific reject."""
+    recommendation = build_recommendation(
+        "review_evaluation",
+        {
+            "evaluation_result": {
+                "verdict": "infrastructure_failed",
+                "feasibility_score": 0.0,
+                "failure_kind": "infrastructure",
+                "failure_category": "job_timeout",
+                "retryable": True,
+                "provenance": {"abstained": False},
+            }
+        },
+    )
+
+    assert recommendation is not None
+    assert recommendation.action == "retry"
+    assert "infrastructure failed" in recommendation.rationale
+    assert "job_timeout" in recommendation.rationale
+    assert "retry evaluation" in recommendation.rationale
+    assert recommendation.details["failure_kind"] == "infrastructure"
+    assert recommendation.details["retryable"] is True
+    # A retry is not agreement evidence for a human approve/reject decision.
+    assert recommendation_agrees(recommendation, "approve") is None
+    assert recommendation_agrees(recommendation, "reject") is None
+
+
+def test_review_evaluation_scientific_failure_still_rejects():
+    recommendation = build_recommendation(
+        "review_evaluation",
+        {
+            "evaluation_result": {
+                "verdict": "inconclusive",
+                "feasibility_score": 0.3,
+                "failure_kind": "experiment",
+                "failure_category": "job_failed",
+            }
+        },
+    )
+
+    assert recommendation is not None
+    assert recommendation.action == "reject"
+    assert recommendation.rationale.startswith("evaluation verdict")
 
 
 def test_edit_counts_as_agreement_with_an_approval_recommendation():
@@ -227,3 +309,26 @@ def test_promotion_criteria_fail_closed_and_explicit_zero_is_met():
     assert criteria_met(None, 100, 1.0) is False
     zero = PromotionCriteria(min_decisions=0, min_agreement_lower_bound=0.0)
     assert criteria_met(zero, 0, None) is True
+
+
+def test_tier_zero_simulation_never_recommends_approval():
+    """ADR-0014: a simulation cannot produce a positive review recommendation."""
+    recommendation = build_recommendation(
+        "review_evaluation",
+        {
+            "evaluation_result": {
+                "verdict": "promising",
+                "feasibility_score": 0.9,
+                "provenance": {"abstained": False},
+                "experiment": {
+                    "tier": 0,
+                    "tier_label": "simulation only",
+                    "real_evidence": False,
+                },
+            }
+        },
+    )
+    assert recommendation is not None
+    assert recommendation.action == "reject"
+    assert "simulation only" in recommendation.rationale
+    assert recommendation.details["tier"] == 0

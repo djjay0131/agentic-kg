@@ -94,6 +94,14 @@ jobs:
   # Deploy to target environment
   deploy:
     needs: [build]
+    # A manual branch deploy that targets staging rolls the same Cloud Run
+    # services as deploy-master.yml, so it joins the same repository-wide
+    # `deploy-staging` group. `cancel-in-progress: false` means a queued deploy
+    # waits for an in-flight one instead of cancelling it mid-roll. Non-staging
+    # targets (dev) get their own group via the expression.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     permissions:
@@ -117,17 +125,25 @@ jobs:
         id: parse
         run: |
           SERVICES="${{ inputs.services }}"
+          SERVICES="$(printf '%s' "$SERVICES" | tr -d '[:space:]')"
+          has_service() {
+            case ",${SERVICES}," in
+              *",$1,"*) echo true ;;
+              *) echo false ;;
+            esac
+          }
           if [ "$SERVICES" = "all" ]; then
             echo "deploy_api=true" >> $GITHUB_OUTPUT
             echo "deploy_ui=true" >> $GITHUB_OUTPUT
             echo "deploy_job=true" >> $GITHUB_OUTPUT
             echo "deploy_experiment=true" >> $GITHUB_OUTPUT
           else
-            echo "deploy_api=$(echo $SERVICES | grep -q 'api' && echo true || echo false)" >> $GITHUB_OUTPUT
-            echo "deploy_ui=$(echo $SERVICES | grep -q 'ui' && echo true || echo false)" >> $GITHUB_OUTPUT
-            echo "deploy_job=$(echo $SERVICES | grep -q 'job' && echo true || echo false)" >> $GITHUB_OUTPUT
-            echo "deploy_experiment=$(echo $SERVICES | grep -q 'experiment' && echo true || echo false)" >> $GITHUB_OUTPUT
+            echo "deploy_api=$(has_service api)" >> $GITHUB_OUTPUT
+            echo "deploy_ui=$(has_service ui)" >> $GITHUB_OUTPUT
+            echo "deploy_job=$(has_service job)" >> $GITHUB_OUTPUT
+            echo "deploy_experiment=$(has_service experiment)" >> $GITHUB_OUTPUT
           fi
+          echo "::notice::deploy services='${SERVICES}' api=$(has_service api) ui=$(has_service ui) job=$(has_service job) experiment=$(has_service experiment)"
 
       - name: Set environment suffix
         id: env
