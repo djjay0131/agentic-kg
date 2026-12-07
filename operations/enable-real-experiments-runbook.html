@@ -45,15 +45,20 @@ are already in Secret Manager.</p>
     <p><strong>Set the flag(s) and apply once.</strong></p>
 
     <div class="language-hcl highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="nx">experiment_tier1_enabled</span> <span class="o">=</span> <span class="kc">true</span>
-<span class="c1"># optional, after the Tier 2 bucket exists:</span>
-<span class="c1"># experiment_tier2_enabled = true</span>
-<span class="c1"># experiment_datasets_bucket = "vt-gcp-00042-agentic-kg-datasets-staging"</span>
-<span class="c1"># experiment_job_timeout     = 1200   # Tier 2 needs &gt;= experiment_tier2_timeout_seconds</span>
+<span class="c1"># Tier 2 (also set these, or the Tier 2 probe reports skipped):</span>
+<span class="nx">experiment_tier2_enabled</span> <span class="o">=</span> <span class="kc">true</span>
+<span class="nx">experiment_datasets_bucket</span> <span class="o">=</span> <span class="s2">"vt-gcp-00042-agentic-kg-datasets-staging"</span>
+<span class="nx">experiment_job_timeout</span>     <span class="o">=</span> <span class="mi">1200</span>   <span class="c1"># Tier 2 needs &gt;= experiment_tier2_timeout_seconds</span>
 </code></pre></div>    </div>
 
+    <p><code class="language-plaintext highlighter-rouge">experiment_datasets_bucket</code> is what creates the curated-datasets bucket and
+its prefix-scoped read grant; with only the flag set and no bucket (and no
+<code class="language-plaintext highlighter-rouge">EXPERIMENT_DATASETS_DIR</code> on the worker) the Tier 2 probe reports <code class="language-plaintext highlighter-rouge">skipped</code>.</p>
+
     <p>Run the reviewed Terraform apply. The plan must show <strong>add/change only,
-0 destroy</strong>; the broker, its identity, its grants and the DNS zone are new
-resources. Staging stays on Tier 0 until the checks below pass.</p>
+0 destroy</strong>; the broker, its identity, its grants, the DNS zone and the
+datasets bucket are new resources. Staging stays on Tier 0 until the checks
+below pass.</p>
   </li>
   <li>
     <p><strong>Run the rotation workflow</strong> so a real signing key exists. The broker
@@ -70,13 +75,24 @@ versions older than the previous.</p>
   </li>
   <li>
     <p><strong>Run <code class="language-plaintext highlighter-rouge">sandbox-check</code> and read both tier probe verdicts.</strong> It runs in the
-same ingest Job, service account and network a real workflow step uses:</p>
+same ingest Job, service account and network a real workflow step uses.
+<code class="language-plaintext highlighter-rouge">deploy-master.yml</code> is push-triggered (it has no <code class="language-plaintext highlighter-rouge">workflow_dispatch</code>), so a
+normal push to master runs the check; re-run it directly in the ingest Job on
+demand:</p>
 
-    <div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code>gh workflow run deploy-master.yml      <span class="c"># the deploy runs sandbox-check</span>
-<span class="c"># or re-run the check in the ingest Job and read its one-line verdict:</span>
-<span class="c">#   "tier1": {"ok": true, "category": "ok", ...}</span>
-<span class="c">#   "tier2": {"ok": true, "category": "ok", ...}</span>
+    <div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code>gcloud run <span class="nb">jobs </span>execute agentic-kg-ingest-staging <span class="se">\</span>
+  <span class="nt">--region</span> us-central1 <span class="nt">--project</span> vt-gcp-00042 <span class="nt">--wait</span> <span class="se">\</span>
+  <span class="nt">--args</span><span class="o">=</span>sandbox-check,--backend<span class="o">=</span>cloudrun_job,--bucket<span class="o">=</span>vt-gcp-00042-agentic-kg-experiments,--prefix<span class="o">=</span>staging,--job<span class="o">=</span>agentic-kg-experiment-staging,--project<span class="o">=</span>vt-gcp-00042,--region<span class="o">=</span>us-central1
+<span class="c"># the execution logs end with one line:</span>
+<span class="c">#   SANDBOX_CHECK_VERDICT {"ok": true, ..., "tiers": {</span>
+<span class="c">#     "tier1": {"ok": true, "category": "ok", ...},</span>
+<span class="c">#     "tier2": {"ok": true, "category": "ok", ...}}}</span>
 </code></pre></div>    </div>
+
+    <p>A merge to master that touches <code class="language-plaintext highlighter-rouge">packages/**</code> triggers <code class="language-plaintext highlighter-rouge">deploy-master</code> (and
+therefore <code class="language-plaintext highlighter-rouge">sandbox-check</code>). If that deploy runs before the apply and rotation
+are done, it reports Tier 1/2 as <code class="language-plaintext highlighter-rouge">skipped</code>, which is expected; re-run the
+check after the apply and rotation to see <code class="language-plaintext highlighter-rouge">ok</code>.</p>
 
     <ul>
       <li>Tier 1 <code class="language-plaintext highlighter-rouge">ok</code> means the broker answered a chat call and an embedding call and
