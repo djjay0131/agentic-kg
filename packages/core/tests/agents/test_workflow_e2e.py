@@ -873,6 +873,12 @@ async def test_expired_background_lease_becomes_a_failed_run(e2e):
     )
     run_id, _ = await runner.start_workflow_async(max_problems=20)
 
+    # A lease only governs a worker that started and then went silent; record
+    # the start so this simulates a killed worker, not a dispatch never picked
+    # up (the dispatch watchdog owns that case).
+    runner._workflows[run_id]["worker_started_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=200)
+    ).isoformat()
     runner._workflows[run_id]["lease_until"] = (
         datetime.now(timezone.utc) - timedelta(seconds=1)
     ).isoformat()
@@ -1202,6 +1208,25 @@ class _OutcomeDispatcher:
         return self.outcome
 
 
+class _ExecutionReadDispatcher(_OutcomeDispatcher):
+    """A dispatcher whose Run Admin client reports one execution's state.
+
+    This is what the watchdog uses to tell a slow cold start (execution still
+    pending/starting) from a dead dispatch (execution terminal, no heartbeat).
+    """
+
+    def __init__(self, outcome: DispatchOutcome, execution_state: dict) -> None:
+        super().__init__(outcome)
+        self.execution_state = execution_state
+        dispatcher = self
+
+        class _Client:
+            def get_execution(self, name: str) -> dict:
+                return dispatcher.execution_state
+
+        self._run_client = _Client()
+
+
 @pytest.mark.asyncio
 async def test_permission_denied_resume_completes_in_request(e2e):
     """No IAM grant: the decision still advances before the response returns."""
@@ -1268,6 +1293,236 @@ async def test_dispatched_worker_that_never_starts_is_failed_by_watchdog(
     assert "no worker started" in reason
     assert "dispatch_result=dispatched" in reason
     assert "e-dead" in reason
+
+
+@pytest.mark.asyncio
+async def test_late_worker_clears_the_watchdog_failure_and_reaches_the_gate(
+    e2e, monkeypatch
+):
+    """A late worker wins: the watchdog failure is recoverable, not terminal.
+
+    The staging run e3c5d87e started 134 s after dispatch, 14 s after the old
+    120 s watchdog had failed it. A worker that then starts must clear *that*
+    failure and continue to the next gate.
+    """
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "1")
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=_OutcomeDispatcher(
+            DispatchOutcome(dispatched=True, execution="exec-late")
+        ),
+    )
+    run_id, dispatched = await runner.start_workflow_async(max_problems=20)
+    assert dispatched is True
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+
+    failed = await runner.get_state(run_id)
+    assert failed["status"] == WorkflowStatus.FAILED.value
+    meta = runner.get_run_metadata(run_id)
+    assert meta["failure_kind"] == "dispatch_watchdog"
+    assert meta["retryable"] is True
+
+    # The slow execution finally starts. It must clear the watchdog failure and
+    # proceed rather than stay failed.
+    runner.record_worker_start(run_id, execution="exec-late")
+    meta = runner.get_run_metadata(run_id)
+    assert meta["status"] == WorkflowStatus.RUNNING.value
+    assert meta["failure_kind"] == ""
+    assert meta["retryable"] is False
+    assert meta["error"] == ""
+
+    state = await runner.advance_workflow(run_id)
+    assert state["status"] == WorkflowStatus.WAITING_CHECKPOINT.value
+    assert state["current_step"] == CheckpointType.SELECT_PROBLEM.value
+
+    # The dispatch -> worker-start latency is recorded for the step.
+    meta = runner.get_run_metadata(run_id)
+    assert meta["dispatch_latency_seconds"] is not None
+    assert any(
+        "after dispatch" in str(message.get("content") or "")
+        for message in state.get("messages", [])
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_execution_past_the_old_watchdog_does_not_fail(
+    e2e, monkeypatch
+):
+    """A still-starting Cloud Run execution is not a dead dispatch.
+
+    The old 120 s bound failed a run while the execution was still pending.
+    With execution evidence the watchdog keeps waiting (up to the hard ceiling).
+    """
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "120")
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=_ExecutionReadDispatcher(
+            DispatchOutcome(dispatched=True, execution="exec-starting"),
+            {"name": "exec-starting", "runningCount": 1, "reconciling": True},
+        ),
+    )
+    run_id, dispatched = await runner.start_workflow_async(max_problems=20)
+    assert dispatched is True
+    # 200 s: past the old 120 s bound, still below the 600 s hard ceiling.
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=200)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+
+    state = await runner.get_state(run_id)
+    assert state["status"] == WorkflowStatus.RUNNING.value
+    assert runner.get_run_metadata(run_id).get("failure_kind", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_terminal_execution_without_a_heartbeat_fails_retryable(
+    e2e, monkeypatch
+):
+    """A terminal execution with no worker heartbeat is a retryable failure."""
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "1")
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=_ExecutionReadDispatcher(
+            DispatchOutcome(dispatched=True, execution="exec-dead"),
+            {
+                "name": "exec-dead",
+                "state": "FAILED",
+                "completionTime": "2026-12-07T03:21:14Z",
+            },
+        ),
+    )
+    run_id, dispatched = await runner.start_workflow_async(max_problems=20)
+    assert dispatched is True
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+
+    state = await runner.get_state(run_id)
+    assert state["status"] == WorkflowStatus.FAILED.value
+    assert "execution finished without a worker heartbeat" in state["errors"][-1]
+    meta = runner.get_run_metadata(run_id)
+    assert meta["failure_kind"] == "dispatch_watchdog"
+    assert meta["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_retry_step_redispatches_start_and_reaches_the_gate(e2e, monkeypatch):
+    """Retry re-dispatches ranking from the saved run without re-asking a gate."""
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "1")
+    dispatcher = _OutcomeDispatcher(
+        DispatchOutcome(dispatched=True, execution="exec-retry-start")
+    )
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=dispatcher,
+    )
+    run_id, _ = await runner.start_workflow_async(max_problems=20)
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+    assert (await runner.get_state(run_id))["status"] == (
+        WorkflowStatus.FAILED.value
+    )
+
+    state, dispatched = await runner.retry_step(run_id)
+    assert dispatched is True
+    assert dispatcher.calls[-1] == (run_id, "start")
+    assert state["status"] == WorkflowStatus.RUNNING.value
+    assert state["current_step"] == "ranking"
+    assert runner.get_run_metadata(run_id)["failure_kind"] == ""
+
+    runner.record_worker_start(run_id, execution="exec-retry-start")
+    state = await runner.advance_workflow(run_id)
+    assert state["status"] == WorkflowStatus.WAITING_CHECKPOINT.value
+    assert state["current_step"] == CheckpointType.SELECT_PROBLEM.value
+
+
+@pytest.mark.asyncio
+async def test_retry_step_resumes_the_saved_decision_without_the_gate(
+    e2e, monkeypatch
+):
+    """Retry after a decision re-runs that step; the gate is not asked again."""
+    monkeypatch.setenv("WORKFLOW_DISPATCH_WATCHDOG_SECONDS", "1")
+    dispatcher = _OutcomeDispatcher(
+        DispatchOutcome(dispatched=True, execution="exec-retry-resume")
+    )
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=dispatcher,
+    )
+    run_id, _ = await runner.start_workflow_async(max_problems=20)
+    runner.record_worker_start(run_id, execution="exec-ranking")
+    await runner.advance_workflow(run_id)
+    await runner.submit_checkpoint(
+        run_id,
+        CheckpointType.SELECT_PROBLEM,
+        CheckpointDecision.APPROVE,
+        feedback="go",
+        edited_data={"problem_id": "p0"},
+    )
+    runner._workflows[run_id]["dispatched_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    ).isoformat()
+    runner._persist_metadata(run_id)
+
+    failed = await runner.get_state(run_id)
+    assert failed["status"] == WorkflowStatus.FAILED.value
+    assert failed["current_step"] == "continuation"
+    assert runner.get_run_metadata(run_id)["failure_kind"] == "dispatch_watchdog"
+
+    state, dispatched = await runner.retry_step(run_id)
+    assert dispatched is True
+    assert dispatcher.calls[-1] == (run_id, "resume")
+    assert state["current_step"] == "continuation"
+
+    runner.record_worker_start(run_id, execution="exec-retry-resume")
+    state = await runner.advance_workflow(run_id)
+    # The saved select_problem approval ran continuation; the next gate is
+    # approve_proposal, never the gate the human already decided.
+    assert state["status"] == WorkflowStatus.WAITING_CHECKPOINT.value
+    assert state["current_step"] == CheckpointType.APPROVE_PROPOSAL.value
+
+
+@pytest.mark.asyncio
+async def test_retry_step_refuses_a_real_failure(e2e):
+    """A run that failed for a real error is not silently retried."""
+    runner = _build_runner(
+        e2e["llm"],
+        e2e["store"],
+        outputs=e2e["outputs"],
+        repo=e2e["repo"],
+        dispatcher=_OutcomeDispatcher(
+            DispatchOutcome(dispatched=True, execution="exec-real")
+        ),
+    )
+    run_id, _ = await runner.start_workflow_async(max_problems=20)
+    await runner._mark_failed(
+        run_id,
+        {"configurable": {"thread_id": run_id}},
+        "LLMTruncationError: output token limit hit",
+    )
+    with pytest.raises(ValueError, match="did not fail for a retryable"):
+        await runner.retry_step(run_id)
 
 
 @pytest.mark.asyncio

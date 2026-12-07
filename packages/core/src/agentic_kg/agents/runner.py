@@ -38,7 +38,11 @@ from agentic_kg.agents.graph_port import (
 )
 from agentic_kg.agents.provenance import AgentOutputStore, InMemoryAgentOutputStore
 from agentic_kg.agents.ranking import RankingAgent
-from agentic_kg.agents.sandbox import ExecutionBackend, create_execution_backend
+from agentic_kg.agents.sandbox import (
+    ExecutionBackend,
+    create_execution_backend,
+    is_execution_terminal,
+)
 from agentic_kg.agents.schemas import (
     CheckpointDecision,
     CheckpointType,
@@ -75,11 +79,41 @@ DEFAULT_HEARTBEAT_SECONDS = 15.0
 #: worker reporting that it started. Dispatch only proves Cloud Run *accepted*
 #: the execution; a rejected entrypoint, a missing secret or a malformed args
 #: override leaves the run with no worker at all. This bound turns that into a
-#: named failure instead of an eternal gate with a consumed decision.
-DEFAULT_DISPATCH_WATCHDOG_SECONDS = 120.0
+#: named, recoverable failure instead of an eternal gate with a consumed
+#: decision. Cloud Run Job cold starts are normally 40-75 s but can be much
+#: slower when the platform is busy, so the default is generous and can be
+#: raised with ``WORKFLOW_DISPATCH_WATCHDOG_SECONDS``.
+DEFAULT_DISPATCH_WATCHDOG_SECONDS = 300.0
+#: The hard ceiling for a dispatched step even when the Cloud Run execution is
+#: still reported as pending/starting. A worker that never starts must not hold
+#: a run forever; past this bound it is failed even if the execution is not yet
+#: terminal.
+DEFAULT_DISPATCH_HARD_CEILING_SECONDS = 600.0
 LEASE_SECONDS_ENV = "WORKFLOW_LEASE_SECONDS"
 HEARTBEAT_SECONDS_ENV = "WORKFLOW_HEARTBEAT_SECONDS"
 DISPATCH_WATCHDOG_SECONDS_ENV = "WORKFLOW_DISPATCH_WATCHDOG_SECONDS"
+DISPATCH_HARD_CEILING_SECONDS_ENV = "WORKFLOW_DISPATCH_HARD_CEILING_SECONDS"
+
+#: Why a run failed. A dispatch/worker failure is recoverable: the decision is
+#: still persisted, the worker never did the work, and a human can retry the
+#: step. Every other failure is a real error and is not retryable.
+FAILURE_KIND_DISPATCH_WATCHDOG = "dispatch_watchdog"
+FAILURE_KIND_WORKER_LOST = "worker_lost"
+FAILURE_KIND_ERROR = "error"
+FAILURE_KIND_STALE = "stale"
+RETRYABLE_FAILURE_KINDS = frozenset(
+    {FAILURE_KIND_DISPATCH_WATCHDOG, FAILURE_KIND_WORKER_LOST}
+)
+
+#: The agent step each gate decision runs (the metadata's in-flight step name)
+#: mapped to the graph node whose resume route starts it. Retrying a failed step
+#: rewinds to that predecessor so the graph runs the step again without asking
+#: the human at the gate.
+_RETRY_PREDECESSOR = {
+    "continuation": "select_problem",
+    "evaluation": "approve_proposal",
+    "synthesis": "review_evaluation",
+}
 
 
 def _positive_seconds(env_name: str, default: float) -> float:
@@ -104,6 +138,13 @@ def _heartbeat_seconds() -> float:
 def _dispatch_watchdog_seconds() -> float:
     return _positive_seconds(
         DISPATCH_WATCHDOG_SECONDS_ENV, DEFAULT_DISPATCH_WATCHDOG_SECONDS
+    )
+
+
+def _dispatch_hard_ceiling_seconds() -> float:
+    return _positive_seconds(
+        DISPATCH_HARD_CEILING_SECONDS_ENV,
+        DEFAULT_DISPATCH_HARD_CEILING_SECONDS,
     )
 
 
@@ -621,6 +662,94 @@ class WorkflowRunner:
             logger.warning("could not list durable run metadata")
             return []
 
+    def _cas_update_metadata(self, run_id: str, mutate: Any) -> bool:
+        """Apply ``mutate`` under a strict revision compare-and-set.
+
+        ``mutate`` receives a fresh copy of the durable metadata and returns the
+        new mapping, or ``None`` to decline because the stored row no longer
+        matches the state the caller intended to change. On a lost race the row
+        is re-read and ``mutate`` is offered the newer copy again, so two
+        writers (the API watchdog and the dispatched worker) can never clobber
+        each other's decision with a stale whole-row write.
+
+        Returns ``True`` when a write landed (or, with no durable store, when
+        the in-process copy was updated), and ``False`` when the mutation was
+        declined or the store kept moving.
+        """
+        store = self._run_store()
+        if store is None:
+            local = self._workflows.get(run_id)
+            if local is None:
+                return False
+            updated = mutate(dict(local))
+            if updated is None:
+                return False
+            self._workflows[run_id] = dict(updated)
+            return True
+        for _ in range(5):
+            durable = self._load_metadata(run_id)
+            if durable is None:
+                return False
+            revision = self._run_revisions.get(run_id, 0)
+            updated = mutate(dict(durable))
+            if updated is None:
+                # Adopt the row the mutation declined against so this process
+                # does not keep serving its older copy.
+                self._workflows[run_id] = dict(durable)
+                self._run_baselines[run_id] = dict(durable)
+                return False
+            updated.setdefault("run_id", run_id)
+            try:
+                new_revision = store.save_run(
+                    run_id, updated, expected_revision=revision
+                )
+            except CheckpointConflictError:
+                # The row moved between the read and the write. Re-read and
+                # let the mutation re-decide against the newer state.
+                continue
+            except Exception:  # noqa: BLE001 - a metadata write must not crash a run
+                logger.warning("could not persist metadata for %s", run_id)
+                return False
+            self._run_revisions[run_id] = int(new_revision)
+            self._workflows[run_id] = dict(updated)
+            self._run_baselines[run_id] = dict(updated)
+            return True
+        logger.warning(
+            "metadata for %s kept changing during a compare-and-set; leaving it "
+            "to the next read",
+            run_id,
+        )
+        return False
+
+    def _dispatched_execution_state(self, execution: str) -> dict | None:
+        """Read the Cloud Run execution named on a dispatched run, if possible.
+
+        The dispatcher's Run Admin client is the only component that can see the
+        execution the platform accepted. When no execution name is recorded, no
+        client is configured, or the read fails for any reason, ``None`` is
+        returned and the caller falls back to the time-based bound. This is
+        evidence, not a requirement: the watchdog still fails a dead run when
+        the API is unavailable.
+        """
+        execution = str(execution or "").strip()
+        if not execution:
+            return None
+        dispatcher = getattr(self, "_dispatcher", None)
+        client = getattr(dispatcher, "_run_client", None)
+        getter = getattr(client, "get_execution", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(execution)
+        except Exception as exc:  # noqa: BLE001 - a read failure is not a failure
+            logger.info(
+                "could not read dispatched execution %s (%s); falling back to "
+                "the time-based dispatch bound",
+                execution,
+                exc,
+            )
+            return None
+
     def _merge_metadata(self, run_id: str) -> dict:
         """Merge the in-process and durable copies into one authoritative dict.
 
@@ -917,6 +1046,101 @@ class WorkflowRunner:
         presented["updated_at"] = now
         return presented, True
 
+    async def retry_step(self, run_id: str) -> tuple[ResearchState, bool]:
+        """Retry the step a dispatch/worker failure interrupted.
+
+        A run failed because its worker never started (or died) is recoverable:
+        the gate decision is already persisted in the checkpoint and no paid
+        work ran. This rewinds the graph to the saved decision's resume route so
+        the *same* agent step runs again without re-asking the human gate,
+        clears only that recoverable failure, and dispatches it. A run that
+        failed for a real error is refused; retrying it would hide the bug.
+
+        Covers ``start`` (ranking), ``select_problem`` (continuation),
+        ``approve_proposal`` (evaluation) and ``review-approve`` (synthesis).
+        Returns ``(state, dispatched)`` like :meth:`submit_checkpoint`.
+        """
+        self._require_workflow(run_id)
+        thread_config = {"configurable": {"thread_id": run_id}}
+        current_state = await self._graph.aget_state(thread_config)
+        meta = self._merge_metadata(run_id)
+        status = str(meta.get("status") or "")
+        failure_kind = str(meta.get("failure_kind") or "")
+        if (
+            status != WorkflowStatus.FAILED.value
+            or failure_kind not in RETRYABLE_FAILURE_KINDS
+        ):
+            raise ValueError(
+                "this run did not fail for a retryable dispatch/worker reason "
+                f"(status={status or 'unknown'}, "
+                f"failure_kind={failure_kind or 'none'})"
+            )
+        step = str(meta.get("current_step") or "")
+        state = dict(current_state.values)
+        predecessor = _RETRY_PREDECESSOR.get(step)
+        if predecessor is not None and state:
+            # ``as_node`` makes the update look like the gate's own output, so
+            # the graph's next node is the step the saved decision chose and the
+            # gate is not presented again.
+            retry_state = {
+                **state,
+                "status": WorkflowStatus.RUNNING.value,
+                "errors": [],
+            }
+            await self._graph.aupdate_state(
+                thread_config, retry_state, as_node=predecessor
+            )
+            state = retry_state
+        else:
+            # ``ranking`` (start) has no predecessor gate; a plain advance
+            # resumes at the entry/next node. A fresh run has no checkpoint yet.
+            state = {
+                **state,
+                "status": WorkflowStatus.RUNNING.value,
+                "errors": [],
+            }
+
+        now = datetime.now(timezone.utc).isoformat()
+        retried_step = step or "ranking"
+
+        def _mutate(meta: dict) -> dict | None:
+            if str(meta.get("status") or "") != WorkflowStatus.FAILED.value:
+                return None
+            if str(meta.get("failure_kind") or "") not in RETRYABLE_FAILURE_KINDS:
+                return None
+            meta["status"] = WorkflowStatus.RUNNING.value
+            meta["current_step"] = retried_step
+            meta["failure_kind"] = ""
+            meta["retryable"] = False
+            meta["error"] = ""
+            meta["step_started_at"] = now
+            meta["updated_at"] = now
+            # A retry is a fresh step: clear the previous dispatch evidence and
+            # latency so it never describes this attempt.
+            meta["execution_mode"] = ""
+            meta["dispatch_result"] = ""
+            meta["job_execution"] = ""
+            meta["dispatch_error"] = ""
+            meta["dispatched_at"] = ""
+            meta["worker_started_at"] = ""
+            meta["heartbeat_at"] = ""
+            meta["lease_until"] = ""
+            meta.pop("dispatch_latency_seconds", None)
+            meta.pop("dispatch_latency_logged", None)
+            return meta
+
+        if not self._cas_update_metadata(run_id, _mutate):
+            raise ValueError("the run changed before the retry could start")
+
+        phase = "start" if retried_step == "ranking" else "resume"
+        dispatched = await self.dispatch(run_id, phase=phase)
+        state["current_step"] = retried_step
+        state["updated_at"] = now
+        if not dispatched:
+            await self.advance_workflow(run_id)
+            return await self.get_state(run_id), False
+        return state, True
+
     async def resume_workflow(
         self,
         run_id: str,
@@ -940,24 +1164,59 @@ class WorkflowRunner:
         )
         return state
 
-    def _touch_running(self, run_id: str, *, current_step: str | None = None) -> None:
-        """Mark a run running and extend its lease now."""
+    def _touch_running(
+        self, run_id: str, *, current_step: str | None = None, execution: str = ""
+    ) -> None:
+        """Mark a run running, extend its lease, and clear a watchdog failure.
+
+        The first heartbeat in a process is also the proof that a worker
+        actually started (dispatch itself must not claim that). If the watchdog
+        already failed this run because no worker had started, a late worker
+        wins: clearing that specific, recoverable failure is the whole point of
+        keeping it distinct from a real error. The clear is a compare-and-set
+        so it cannot race a fresh watchdog write.
+        """
         now = datetime.now(timezone.utc)
-        meta = self._merge_metadata(run_id)
-        meta["status"] = WorkflowStatus.RUNNING.value
-        # The first heartbeat in a process is also the proof that a worker
-        # actually started (dispatch itself must not claim that).
-        if not meta.get("worker_started_at"):
-            meta["worker_started_at"] = now.isoformat()
-        if current_step:
-            meta["current_step"] = current_step
-            meta["step_started_at"] = now.isoformat()
-        meta["heartbeat_at"] = now.isoformat()
-        meta["lease_until"] = (
-            now + timedelta(seconds=_lease_seconds())
-        ).isoformat()
-        meta["updated_at"] = now.isoformat()
-        self._persist_metadata(run_id)
+        execution = str(execution or "")
+
+        def _mutate(meta: dict) -> dict | None:
+            status = str(meta.get("status") or "")
+            if (
+                status == WorkflowStatus.FAILED.value
+                and str(meta.get("failure_kind") or "")
+                == FAILURE_KIND_DISPATCH_WATCHDOG
+            ):
+                stored_execution = str(meta.get("job_execution") or "")
+                if (
+                    execution
+                    and stored_execution
+                    and execution != stored_execution
+                ):
+                    # Another execution owns this run; this worker must not
+                    # clear that dispatch's failure.
+                    return None
+                meta["failure_kind"] = ""
+                meta["retryable"] = False
+                meta["error"] = ""
+                logger.warning(
+                    "late worker for workflow %s cleared the dispatch watchdog "
+                    "failure and is continuing",
+                    run_id,
+                )
+            meta["status"] = WorkflowStatus.RUNNING.value
+            if not meta.get("worker_started_at"):
+                meta["worker_started_at"] = now.isoformat()
+            if current_step:
+                meta["current_step"] = current_step
+                meta["step_started_at"] = now.isoformat()
+            meta["heartbeat_at"] = now.isoformat()
+            meta["lease_until"] = (
+                now + timedelta(seconds=_lease_seconds())
+            ).isoformat()
+            meta["updated_at"] = now.isoformat()
+            return meta
+
+        self._cas_update_metadata(run_id, _mutate)
 
     def record_worker_start(self, run_id: str, *, execution: str = "") -> None:
         """Write the worker-started heartbeat before any agent work.
@@ -965,14 +1224,51 @@ class WorkflowRunner:
         A Cloud Run Job calls this as its first action. It is what distinguishes
         "the platform accepted the execution but the entrypoint never loaded the
         run" from "the worker is alive and working"; the watchdog fails the
-        former by name after the configured bound.
+        former by name after the configured bound. It also records the
+        dispatch-to-worker-start latency for this step.
         """
-        self._touch_running(run_id)
-        if execution:
-            current = self._workflows[run_id]
-            current["job_execution"] = str(execution)
-            self._persist_metadata(run_id)
-        logger.info("workflow %s worker started (%s)", run_id, execution or "in-request")
+        self._touch_running(run_id, execution=execution)
+        now = datetime.now(timezone.utc)
+
+        def _mutate(meta: dict) -> dict | None:
+            if execution:
+                meta["job_execution"] = str(execution)
+            dispatched = _parse_timestamp(meta.get("dispatched_at"))
+            if dispatched is not None and meta.get("worker_started_at"):
+                latency = max(0.0, (now - dispatched).total_seconds())
+                meta["dispatch_latency_seconds"] = round(latency, 3)
+                meta["worker_start_step"] = str(meta.get("current_step") or "")
+                # The activity-log line is written by ``advance_workflow`` once
+                # the step finishes; flag it as not yet logged.
+                meta["dispatch_latency_logged"] = False
+                logger.info(
+                    "workflow %s worker started %.1fs after dispatch (step %s, "
+                    "execution %s)",
+                    run_id,
+                    latency,
+                    meta.get("worker_start_step") or "<unknown>",
+                    execution or "<in-request>",
+                )
+            return meta
+
+        self._cas_update_metadata(run_id, _mutate)
+        logger.info(
+            "workflow %s worker started (%s)", run_id, execution or "in-request"
+        )
+
+    async def _log_dispatch_latency(self, run_id: str) -> None:
+        """Append the dispatch-to-worker-start latency to the activity log."""
+        meta = self._merge_metadata(run_id)
+        latency = meta.get("dispatch_latency_seconds")
+        if latency is None or meta.get("dispatch_latency_logged"):
+            return
+        step = str(meta.get("worker_start_step") or meta.get("current_step") or "")
+        line = f"Worker started {float(latency):.1f}s after dispatch"
+        if step:
+            line += f" (step {step})"
+        await self._record_message(run_id, line)
+        meta["dispatch_latency_logged"] = True
+        self._persist_metadata(run_id)
 
     def _clear_lease(self, run_id: str) -> None:
         meta = self._workflows.get(run_id)
@@ -1077,6 +1373,10 @@ class WorkflowRunner:
             )
         else:
             await self._sync_metadata(run_id, thread_config)
+        try:
+            await self._log_dispatch_latency(run_id)
+        except Exception:  # noqa: BLE001 - a latency line must not fail a run
+            logger.warning("could not log dispatch latency for %s", run_id)
         self._clear_lease(run_id)
         return await self.get_state(run_id)
 
@@ -1153,6 +1453,12 @@ class WorkflowRunner:
         for run_id, meta in snapshot.items():
             if meta.get("status") != WorkflowStatus.RUNNING.value:
                 continue
+            # A lease only exists once a worker has started and extends it. A
+            # dispatched run whose worker never started has no owner to lose;
+            # the dispatch watchdog (not this lease) governs that wait, so it
+            # can stay alive while the execution is still starting.
+            if not meta.get("worker_started_at"):
+                continue
             lease = str(meta.get("lease_until") or "")
             if not lease:
                 continue
@@ -1164,6 +1470,7 @@ class WorkflowRunner:
                 {"configurable": {"thread_id": run_id}},
                 "background execution lease expired: the worker stopped "
                 "heartbeating (crashed, killed or out of time)",
+                failure_kind=FAILURE_KIND_WORKER_LOST,
             )
             expired.append(run_id)
         if expired:
@@ -1194,6 +1501,7 @@ class WorkflowRunner:
         self, snapshot: Mapping[str, dict], now: datetime
     ) -> list[str]:
         threshold = _dispatch_watchdog_seconds()
+        ceiling = _dispatch_hard_ceiling_seconds()
         stalled: list[str] = []
         for run_id, meta in snapshot.items():
             if meta.get("status") != WorkflowStatus.RUNNING.value:
@@ -1217,26 +1525,68 @@ class WorkflowRunner:
             execution = str(meta.get("job_execution") or "")
             dispatch_result = str(meta.get("dispatch_result") or "unknown")
             dispatch_error = str(meta.get("dispatch_error") or "").strip()
-            if worker_started is None:
-                reason = (
-                    f"decision was applied but no worker started within "
-                    f"{int(threshold)}s (dispatch_result={dispatch_result}"
-                    f"{f', job_execution={execution}' if execution else ''}"
-                    f"{f', dispatch_error={dispatch_error}' if dispatch_error else ''})"
-                )
-            else:
+            failure_kind = FAILURE_KIND_DISPATCH_WATCHDOG
+            require_no_worker = True
+            if worker_started is not None:
                 reason = (
                     f"worker stopped heartbeating for more than {int(threshold)}s "
                     f"(last heartbeat {last_alive.isoformat()}, "
                     f"dispatch_result={dispatch_result}"
                     f"{f', job_execution={execution}' if execution else ''})"
                 )
-            await self._mark_failed(
+                failure_kind = FAILURE_KIND_WORKER_LOST
+                require_no_worker = False
+            else:
+                # Before failing a dispatch that has no worker, ask the platform
+                # whether the execution is still pending/starting. A slow cold
+                # start (or a busy Job queue) is not a failure; only a terminal
+                # execution with no heartbeat, or the hard ceiling, is.
+                execution_state = self._dispatched_execution_state(execution)
+                execution_terminal = (
+                    is_execution_terminal(execution_state)
+                    if execution_state is not None
+                    else None
+                )
+                if execution_terminal is False and age <= ceiling:
+                    logger.info(
+                        "workflow %s execution %s is still starting after %.0fs; "
+                        "not failing yet (hard ceiling %.0fs)",
+                        run_id,
+                        execution or "<unknown>",
+                        age,
+                        ceiling,
+                    )
+                    continue
+                if execution_terminal is True:
+                    reason = (
+                        "the dispatched execution finished without a worker "
+                        f"heartbeat (dispatch_result={dispatch_result}"
+                        f"{f', job_execution={execution}' if execution else ''}"
+                        f"{f', dispatch_error={dispatch_error}' if dispatch_error else ''})"
+                    )
+                elif execution_terminal is None:
+                    reason = (
+                        f"decision was applied but no worker started within "
+                        f"{int(threshold)}s (dispatch_result={dispatch_result}"
+                        f"{f', job_execution={execution}' if execution else ''}"
+                        f"{f', dispatch_error={dispatch_error}' if dispatch_error else ''})"
+                    )
+                else:
+                    reason = (
+                        "decision was applied but no worker started within the "
+                        f"{int(ceiling)}s hard ceiling even though the execution "
+                        f"never became terminal (dispatch_result={dispatch_result}"
+                        f"{f', job_execution={execution}' if execution else ''})"
+                    )
+            applied = await self._mark_failed(
                 run_id,
                 {"configurable": {"thread_id": run_id}},
                 reason,
+                failure_kind=failure_kind,
+                require_no_worker=require_no_worker,
             )
-            stalled.append(run_id)
+            if applied:
+                stalled.append(run_id)
         if stalled:
             logger.warning(
                 "closed %d stalled workflow run(s): %s", len(stalled), stalled
@@ -1455,12 +1805,18 @@ class WorkflowRunner:
         run_id: str,
         thread_config: dict,
         message: str,
-    ) -> None:
-        """Record a terminal failure in both metadata and the checkpoint."""
-        meta = self._merge_metadata(run_id)
-        meta.setdefault(
-            "created_at", datetime.now(timezone.utc).isoformat()
-        )
+        *,
+        failure_kind: str = FAILURE_KIND_ERROR,
+        require_no_worker: bool = False,
+    ) -> bool:
+        """Record a terminal failure in both metadata and the checkpoint.
+
+        ``failure_kind`` distinguishes a real error from the recoverable
+        dispatch/worker failures a human can retry. ``require_no_worker`` makes
+        the write a compare-and-set against the durable row: if a worker started
+        after the caller's snapshot, the mutation declines instead of failing a
+        live run. Returns whether the failure was recorded.
+        """
         state: dict[str, Any] = {}
         try:
             snapshot = await self._graph.aget_state(thread_config)
@@ -1468,11 +1824,42 @@ class WorkflowRunner:
         except Exception:  # noqa: BLE001 - metadata still carries the failure
             logger.warning("could not read checkpoint state for %s", run_id)
 
-        step = state.get("current_step") or meta.get("current_step") or ""
+        now = datetime.now(timezone.utc).isoformat()
+        applied = {"value": False}
+
+        def _mutate(meta: dict) -> dict | None:
+            if require_no_worker and meta.get("worker_started_at"):
+                # A worker started between the sweep's snapshot and this write;
+                # the late worker owns the run now.
+                applied["value"] = False
+                return None
+            step = (
+                meta.get("current_step")
+                or state.get("current_step")
+                or ""
+            )
+            meta.setdefault("created_at", now)
+            meta.update(
+                status=WorkflowStatus.FAILED.value,
+                current_step=step,
+                error=message,
+                failure_kind=failure_kind,
+                retryable=failure_kind in RETRYABLE_FAILURE_KINDS,
+                updated_at=now,
+                lease_until="",
+            )
+            applied["value"] = True
+            return meta
+
+        if not self._cas_update_metadata(run_id, _mutate):
+            return False
+
+        step = self._workflows.get(run_id, {}).get("current_step") or state.get(
+            "current_step", ""
+        )
         errors = [str(error) for error in (state.get("errors") or [])]
         if message not in errors:
             errors.append(message)
-        now = datetime.now(timezone.utc).isoformat()
         state.update(
             run_id=state.get("run_id", run_id),
             status=WorkflowStatus.FAILED.value,
@@ -1480,20 +1867,13 @@ class WorkflowRunner:
             errors=errors,
             updated_at=now,
         )
-        meta.update(
-            status=WorkflowStatus.FAILED.value,
-            current_step=step,
-            error=message,
-            updated_at=now,
-            lease_until="",
-        )
         try:
             await self._graph.aupdate_state(thread_config, state)
         except Exception:  # noqa: BLE001 - no checkpoint may exist yet
             logger.warning(
                 "could not persist failed state for %s; metadata only", run_id
             )
-        self._persist_metadata(run_id)
+        return applied["value"]
 
     async def reconcile_stale_runs(self) -> list[str]:
         """Mark runs left ``running`` by a dead process as failed.
@@ -1537,7 +1917,9 @@ class WorkflowRunner:
                 "stale: the process that started this run exited and no "
                 "resumable checkpoint exists"
             )
-            await self._mark_failed(run_id, thread_config, message)
+            await self._mark_failed(
+                run_id, thread_config, message, failure_kind=FAILURE_KIND_STALE
+            )
             stale.append(run_id)
         if stale:
             logger.warning("closed %d stale workflow run(s): %s", len(stale), stale)

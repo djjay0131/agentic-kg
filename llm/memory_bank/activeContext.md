@@ -7,6 +7,35 @@ Last updated: 2026-11-28
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Slow-starting worker + retryable dispatch failure (2026-12-07, T75)
+
+`fix/dispatch-watchdog-late-worker` fixes the staging run e3c5d87e: a
+`select_problem` decision dispatched at 03:19:00.7 started its worker at
+03:21:14.8, 134 s after dispatch and 14 s after the old 120 s watchdog had
+already failed the run.
+
+- **Late worker wins.** A watchdog failure is now a distinct recoverable state
+  (`failure_kind=dispatch_watchdog`, `retryable=true`), not an error. When the
+  dispatched worker finally reports its start/heartbeat, it clears that specific
+  failure under the revision compare-and-set and proceeds to the next gate.
+- **Watchdog is evidence-based.** Default 300 s
+  (`WORKFLOW_DISPATCH_WATCHDOG_SECONDS`) plus a 600 s hard ceiling
+  (`WORKFLOW_DISPATCH_HARD_CEILING_SECONDS`). While the dispatched Cloud Run v2
+  Execution is still pending/starting (the #173 reader), the run is not failed;
+  it fails on a terminal execution with no heartbeat, or at the hard ceiling.
+  The pre-start lease no longer expires a run whose worker never started.
+- **Retry step.** `POST /api/agents/workflows/{id}/retry` (UI: Retry step) and
+  `WorkflowRunner.retry_step` re-dispatch the same step from the saved decision
+  without re-asking the gate: start (ranking), select_problem (continuation),
+  approve_proposal (evaluation), review-approve (synthesis). Real errors are
+  refused (409).
+- **Latency.** Dispatch-to-worker-start seconds are stored per step and appended
+  to the activity log; no T73 latency summary exists on master, so this only
+  logs.
+- Tests: late worker after watchdog reaches the gate; pending execution past
+  120 s does not fail; terminal execution without heartbeat fails retryable;
+  retry through the compiled graph and the API mirror.
+
 ## Broker hardening — durable ledger + a concrete Tier 1 path (2026-12-06, T72)
 
 `feat/experiment-broker-hardening` closes the two gaps that kept the merged
