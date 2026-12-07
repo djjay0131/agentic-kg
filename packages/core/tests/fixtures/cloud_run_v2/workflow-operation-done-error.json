@@ -1,0 +1,12 @@
+{
+  "name": "projects/vt-gcp-00042/locations/us-central1/operations/8f0b2d1c-6a7e-4f3b-9c2d-1e0f3a4b5c6d",
+  "metadata": {
+    "@type": "type.googleapis.com/google.cloud.run.v2.Job",
+    "name": "projects/vt-gcp-00042/locations/us-central1/jobs/agentic-kg-ingest-staging"
+  },
+  "done": true,
+  "error": {
+    "code": 9,
+    "message": "Quota exceeded for Cloud Run Jobs executions: tasks per project per region"
+  }
+}

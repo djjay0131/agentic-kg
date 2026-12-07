@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
@@ -40,8 +40,11 @@ from agentic_kg.agents.provenance import AgentOutputStore, InMemoryAgentOutputSt
 from agentic_kg.agents.ranking import RankingAgent
 from agentic_kg.agents.sandbox import (
     ExecutionBackend,
+    ExecutionOperationError,
     create_execution_backend,
     is_execution_terminal,
+    is_operation,
+    operation_execution_name,
 )
 from agentic_kg.agents.schemas import (
     CheckpointDecision,
@@ -160,6 +163,76 @@ def _parse_timestamp(raw: object) -> datetime | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value
+
+
+def _execution_short_name(value: object) -> str:
+    """The execution *short* name from a Cloud Run resource name, or ``""``.
+
+    The two sides of a dispatch record the same execution differently: the
+    ``:run`` operation returns the long-running Operation name, the completed
+    operation's response names the Execution as ``.../executions/<short>``, and
+    the worker reports ``CLOUD_RUN_EXECUTION`` as just ``<short>``. Comparing
+    those raw strings never matches on real staging (an operation path is not an
+    execution path). This normalises both to the short name; an operation name
+    or anything else that is not an execution cannot be reduced to one, so it
+    returns ``""`` and the caller treats the run id as the identity.
+    """
+    text = str(value or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if "/executions/" in text:
+        remainder = text.rsplit("/executions/", 1)[1]
+        return remainder.split("/", 1)[0]
+    if "/" in text:
+        # An operation (``.../operations/<uuid>``) or another resource: not an
+        # execution short name.
+        return ""
+    return text
+
+
+def _worker_owns_run(meta: Mapping[str, Any], execution: object) -> bool:
+    """Whether ``execution`` identifies the attempt this run currently records.
+
+    Only two genuinely different, resolvable execution short names mean the run
+    belongs to another attempt (a superseded retry). An operation name, a missing
+    name or an in-process heartbeat (``execution=""``) cannot disprove ownership,
+    so the run id remains the identity and the worker is allowed through.
+    """
+    worker_name = _execution_short_name(execution)
+    stored_name = _execution_short_name(
+        meta.get("job_execution")
+    ) or _execution_short_name(meta.get("job_operation"))
+    return not (worker_name and stored_name and worker_name != stored_name)
+
+
+@dataclass
+class _DispatchExecutionEvidence:
+    """What the platform reports about a dispatched run.
+
+    ``terminal`` is ``True`` (finished), ``False`` (still starting) or ``None``
+    (unknown: no client or the read failed), so the watchdog can fall back to
+    the time-based bound. ``error`` carries an operation-level failure message.
+    ``execution``/``operation`` are resource names once known, so the sweep can
+    persist the resolved execution and skip the extra operation read next time.
+    """
+
+    terminal: bool | None = None
+    error: str = ""
+    execution: str = ""
+    operation: str = ""
+
+
+def _remember_dispatch_resources(evidence: _DispatchExecutionEvidence) -> Any:
+    """A metadata mutation that persists the resolved dispatch resource names."""
+
+    def _mutate(meta: dict) -> dict:
+        if evidence.execution:
+            meta["job_execution"] = evidence.execution
+        if evidence.operation:
+            meta["job_operation"] = evidence.operation
+        return meta
+
+    return _mutate
 
 
 class WorkflowRunner:
@@ -392,6 +465,7 @@ class WorkflowRunner:
             "dispatch_phase": "",
             "dispatch_result": "",
             "job_execution": "",
+            "job_operation": "",
             "dispatch_error": "",
             "dispatched_at": "",
             "worker_started_at": "",
@@ -516,6 +590,10 @@ class WorkflowRunner:
         meta["dispatch_phase"] = phase
         meta["dispatch_result"] = outcome.result
         meta["job_execution"] = outcome.execution
+        # ``run_job`` returns the long-running Operation name. Keep it beside
+        # the execution name so a later sweep can resolve the Execution the
+        # operation created without treating the operation as an execution.
+        meta["job_operation"] = outcome.execution
         meta["dispatch_error"] = outcome.error
         meta["dispatched_at"] = now.isoformat()
         meta["updated_at"] = now.isoformat()
@@ -721,34 +799,91 @@ class WorkflowRunner:
         )
         return False
 
-    def _dispatched_execution_state(self, execution: str) -> dict | None:
-        """Read the Cloud Run execution named on a dispatched run, if possible.
+    def _dispatched_execution_evidence(
+        self, job_execution: str, job_operation: str = ""
+    ) -> _DispatchExecutionEvidence:
+        """Read the Run operation / Execution named on a dispatched run.
 
-        The dispatcher's Run Admin client is the only component that can see the
-        execution the platform accepted. When no execution name is recorded, no
-        client is configured, or the read fails for any reason, ``None`` is
-        returned and the caller falls back to the time-based bound. This is
-        evidence, not a requirement: the watchdog still fails a dead run when
-        the API is unavailable.
+        ``POST .../jobs/<job>:run`` returns a **long-running Operation**, not an
+        Execution. #173 taught the sandbox to poll the operation's ``done`` and
+        resolve its ``response`` Execution; this reuses those helpers for the
+        watchdog. Reading an operation name as if it were an Execution is why a
+        dispatch whose operation had already failed (or whose execution had
+        already failed) was never detected until the hard ceiling.
+
+        Prefers the persisted ``job_operation`` (the operation is the only thing
+        known at dispatch time); falls back to ``job_execution`` for legacy rows
+        that stored the operation name there. An operation that is not ``done``
+        is still starting; one that is ``done`` with an ``error`` is a terminal
+        dispatch failure; one that is ``done`` with a response names the
+        Execution, which is then read and judged. Whatever the read yields is
+        returned as evidence, never raised: the watchdog still has the
+        time-based bound when the API is unavailable.
         """
-        execution = str(execution or "").strip()
-        if not execution:
-            return None
+        execution_name = str(job_execution or "").strip()
+        operation_name = str(job_operation or "").strip()
+        target = operation_name or execution_name
+        if not target:
+            return _DispatchExecutionEvidence()
+
         dispatcher = getattr(self, "_dispatcher", None)
         client = getattr(dispatcher, "_run_client", None)
         getter = getattr(client, "get_execution", None)
         if not callable(getter):
-            return None
-        try:
-            return getter(execution)
-        except Exception as exc:  # noqa: BLE001 - a read failure is not a failure
-            logger.info(
-                "could not read dispatched execution %s (%s); falling back to "
-                "the time-based dispatch bound",
-                execution,
-                exc,
+            return _DispatchExecutionEvidence(
+                execution=execution_name, operation=operation_name
             )
-            return None
+
+        def _read(name: str) -> dict | None:
+            try:
+                return getter(name)
+            except Exception as exc:  # noqa: BLE001 - a read failure is not a failure
+                logger.info(
+                    "could not read dispatched resource %s (%s); falling back "
+                    "to the time-based dispatch bound",
+                    name,
+                    exc,
+                )
+                return None
+
+        evidence = _DispatchExecutionEvidence(
+            execution=execution_name, operation=operation_name
+        )
+        current = _read(target)
+        if current is None:
+            return evidence
+
+        if is_operation(current):
+            name = current.get("name")
+            if isinstance(name, str) and name:
+                evidence.operation = name
+            if not current.get("done"):
+                # The platform has not finished creating the execution yet.
+                evidence.terminal = False
+                return evidence
+            if current.get("error"):
+                evidence.terminal = True
+                evidence.error = str(ExecutionOperationError(current))
+                return evidence
+            resolved = operation_execution_name(current)
+            if not resolved:
+                # Done without an execution and without an error object: this
+                # is still a failed start, not a running worker.
+                evidence.terminal = True
+                evidence.error = str(ExecutionOperationError(current))
+                return evidence
+            evidence.execution = resolved
+            current = _read(resolved)
+            if current is None:
+                # The operation created the execution but we cannot read it;
+                # the time-based bound still applies.
+                return evidence
+
+        evidence.terminal = is_execution_terminal(current)
+        name = current.get("name")
+        if isinstance(name, str) and name and not is_operation(current):
+            evidence.execution = name
+        return evidence
 
     def _merge_metadata(self, run_id: str) -> dict:
         """Merge the in-process and durable copies into one authoritative dict.
@@ -928,6 +1063,7 @@ class WorkflowRunner:
         meta["execution_mode"] = ""
         meta["dispatch_result"] = ""
         meta["job_execution"] = ""
+        meta["job_operation"] = ""
         meta["dispatch_error"] = ""
         meta["dispatched_at"] = ""
         meta["worker_started_at"] = ""
@@ -1030,6 +1166,7 @@ class WorkflowRunner:
         meta["execution_mode"] = ""
         meta["dispatch_result"] = ""
         meta["job_execution"] = ""
+        meta["job_operation"] = ""
         meta["dispatch_error"] = ""
         meta["dispatched_at"] = ""
         meta["worker_started_at"] = ""
@@ -1120,6 +1257,7 @@ class WorkflowRunner:
             meta["execution_mode"] = ""
             meta["dispatch_result"] = ""
             meta["job_execution"] = ""
+            meta["job_operation"] = ""
             meta["dispatch_error"] = ""
             meta["dispatched_at"] = ""
             meta["worker_started_at"] = ""
@@ -1166,7 +1304,7 @@ class WorkflowRunner:
 
     def _touch_running(
         self, run_id: str, *, current_step: str | None = None, execution: str = ""
-    ) -> None:
+    ) -> bool:
         """Mark a run running, extend its lease, and clear a watchdog failure.
 
         The first heartbeat in a process is also the proof that a worker
@@ -1175,26 +1313,24 @@ class WorkflowRunner:
         wins: clearing that specific, recoverable failure is the whole point of
         keeping it distinct from a real error. The clear is a compare-and-set
         so it cannot race a fresh watchdog write.
+
+        Returns whether the mutation landed. A worker whose execution identity
+        is a genuinely different attempt is declined (``False``).
         """
         now = datetime.now(timezone.utc)
         execution = str(execution or "")
 
         def _mutate(meta: dict) -> dict | None:
+            if not _worker_owns_run(meta, execution):
+                # A worker from a superseded execution (a retry started a new
+                # attempt) must not mutate the current attempt's state.
+                return None
             status = str(meta.get("status") or "")
             if (
                 status == WorkflowStatus.FAILED.value
                 and str(meta.get("failure_kind") or "")
                 == FAILURE_KIND_DISPATCH_WATCHDOG
             ):
-                stored_execution = str(meta.get("job_execution") or "")
-                if (
-                    execution
-                    and stored_execution
-                    and execution != stored_execution
-                ):
-                    # Another execution owns this run; this worker must not
-                    # clear that dispatch's failure.
-                    return None
                 meta["failure_kind"] = ""
                 meta["retryable"] = False
                 meta["error"] = ""
@@ -1216,7 +1352,7 @@ class WorkflowRunner:
             meta["updated_at"] = now.isoformat()
             return meta
 
-        self._cas_update_metadata(run_id, _mutate)
+        return self._cas_update_metadata(run_id, _mutate)
 
     def record_worker_start(self, run_id: str, *, execution: str = "") -> None:
         """Write the worker-started heartbeat before any agent work.
@@ -1231,6 +1367,10 @@ class WorkflowRunner:
         now = datetime.now(timezone.utc)
 
         def _mutate(meta: dict) -> dict | None:
+            if not _worker_owns_run(meta, execution):
+                # This worker belongs to a superseded attempt; never let it
+                # overwrite the current attempt's execution record.
+                return None
             if execution:
                 meta["job_execution"] = str(execution)
             dispatched = _parse_timestamp(meta.get("dispatched_at"))
@@ -1523,6 +1663,7 @@ class WorkflowRunner:
             if age <= threshold:
                 continue
             execution = str(meta.get("job_execution") or "")
+            operation = str(meta.get("job_operation") or "")
             dispatch_result = str(meta.get("dispatch_result") or "unknown")
             dispatch_error = str(meta.get("dispatch_error") or "").strip()
             failure_kind = FAILURE_KIND_DISPATCH_WATCHDOG
@@ -1538,26 +1679,45 @@ class WorkflowRunner:
                 require_no_worker = False
             else:
                 # Before failing a dispatch that has no worker, ask the platform
-                # whether the execution is still pending/starting. A slow cold
-                # start (or a busy Job queue) is not a failure; only a terminal
-                # execution with no heartbeat, or the hard ceiling, is.
-                execution_state = self._dispatched_execution_state(execution)
-                execution_terminal = (
-                    is_execution_terminal(execution_state)
-                    if execution_state is not None
-                    else None
-                )
+                # whether the operation/execution is still pending/starting. A
+                # slow cold start (or a busy Job queue) is not a failure; only a
+                # terminal operation/execution with no heartbeat, an operation
+                # that finished with an error, or the hard ceiling is.
+                evidence = self._dispatched_execution_evidence(execution, operation)
+                # Persist the resolved Execution resource name (and keep the
+                # operation name beside it) so later sweeps skip the extra
+                # operation read. A lost CAS is harmless: the next sweep retries.
+                if (evidence.execution and evidence.execution != execution) or (
+                    evidence.operation and evidence.operation != operation
+                ):
+                    self._cas_update_metadata(
+                        run_id, _remember_dispatch_resources(evidence)
+                    )
+                    execution = evidence.execution or execution
+                    operation = evidence.operation or operation
+                execution_terminal = evidence.terminal
                 if execution_terminal is False and age <= ceiling:
                     logger.info(
                         "workflow %s execution %s is still starting after %.0fs; "
                         "not failing yet (hard ceiling %.0fs)",
                         run_id,
-                        execution or "<unknown>",
+                        execution or operation or "<unknown>",
                         age,
                         ceiling,
                     )
                     continue
-                if execution_terminal is True:
+                if execution_terminal is True and evidence.error:
+                    # The :run operation itself finished with an error (quota,
+                    # bad entrypoint, missing secret). That is a dispatch
+                    # failure, retryable, and must not wait for the ceiling.
+                    target = operation or execution
+                    reason = (
+                        "the dispatched Cloud Run operation failed before a "
+                        f"worker started ({evidence.error}"
+                        f"{f', job_operation={target}' if target else ''}"
+                        f"{f', dispatch_error={dispatch_error}' if dispatch_error else ''})"
+                    )
+                elif execution_terminal is True:
                     reason = (
                         "the dispatched execution finished without a worker "
                         f"heartbeat (dispatch_result={dispatch_result}"
