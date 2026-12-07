@@ -15,7 +15,7 @@ class TestHealthEndpoint:
     """E2E tests for health endpoint."""
 
     def test_health_returns_ok(self, api_client: httpx.Client):
-        """Test health endpoint returns OK status."""
+        """Liveness returns OK without requiring the database."""
         response = api_client.get("/health")
 
         assert response.status_code == 200
@@ -23,10 +23,11 @@ class TestHealthEndpoint:
         assert data["status"] == "ok"
         assert "neo4j_connected" in data
 
-    def test_health_neo4j_connected(self, api_client: httpx.Client):
-        """Test that Neo4j is connected in staging."""
-        response = api_client.get("/health")
+    def test_ready_neo4j_connected(self, api_client: httpx.Client):
+        """The deep readiness check confirms Neo4j is connected in staging."""
+        response = api_client.get("/ready")
 
+        assert response.status_code == 200
         data = response.json()
         assert data["neo4j_connected"] is True
 
