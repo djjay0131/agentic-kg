@@ -4001,6 +4001,26 @@ resource "google_logging_metric" "api_request_latency" {
     metric_kind = "DELTA"
     value_type  = "DISTRIBUTION"
     unit        = "ms"
+
+    # One label descriptor per label_extractors entry is required by the
+    # Logging API ("Number of label descriptors must match number of label
+    # extractors"). The value types mirror the JSON the API logs: route is a
+    # string, status an integer, cold_start a boolean.
+    labels {
+      key         = "route"
+      value_type  = "STRING"
+      description = "HTTP route template (parameterised paths collapse to one series)"
+    }
+    labels {
+      key         = "status"
+      value_type  = "INT64"
+      description = "HTTP response status code"
+    }
+    labels {
+      key         = "cold_start"
+      value_type  = "BOOL"
+      description = "True on the first non-probe request an instance serves"
+    }
   }
 
   value_extractor = "EXTRACT(jsonPayload.duration_ms)"
