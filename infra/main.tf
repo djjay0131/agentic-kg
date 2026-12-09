@@ -422,6 +422,17 @@ resource "google_secret_manager_secret" "experiment_broker_token" {
     auto {}
   }
 
+  # rotate-experiment-broker-token.yml owns the `previous` version alias at run
+  # time: it points the alias at the superseded key so the broker verifies the
+  # current and previous keys while cutting over. Terraform declares no alias,
+  # so an apply would otherwise clear it (the 2026-12-09 concurrent apply
+  # dropped `version_aliases.previous = "1"`). The API_KEY, Neo4j and vendor-key
+  # secrets set no alias — their workflows only add/disable versions — so only
+  # this container needs the guard.
+  lifecycle {
+    ignore_changes = [version_aliases]
+  }
+
   depends_on = [google_project_service.apis]
 }
 
@@ -2480,6 +2491,15 @@ resource "google_cloud_run_v2_job" "rotate_broker_token" {
       template[0].template[0].containers[0].image,
       template[0].labels,
       template[0].annotations,
+      # rotate-experiment-broker-token.yml re-pins the container on every run
+      # with `--command=python --args=-m,agentic_kg.rotate_broker_token_gcp`,
+      # so the workflow owns this command/args split. Terraform declares the
+      # same entrypoint as one `command` list; without ignoring both, an apply
+      # rewrites the split (the 2026-12-09 concurrent apply reset `args`) and a
+      # half-applied change can run the module twice. The workflow does not
+      # touch `env`, so env stays managed here.
+      template[0].template[0].containers[0].command,
+      template[0].template[0].containers[0].args,
     ]
   }
 
