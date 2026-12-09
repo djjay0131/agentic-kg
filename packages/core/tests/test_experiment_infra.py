@@ -256,11 +256,23 @@ class TestBrokerTokenRotation:
 
     def test_rotation_accepts_current_plus_previous(self):
         workflow = self._WORKFLOW.read_text(encoding="utf-8")
-        # The superseded key stays resolvable through an alias; the broker
-        # reads it. Only versions older than the previous are disabled.
-        assert "--update-aliases" in workflow
-        assert "tail -n +3" in workflow
+        # The superseded key stays resolvable through the `previous` alias; the
+        # broker reads it. Only the current and previous versions stay enabled.
+        # The alias flag is `--update-version-aliases` (not the nonexistent
+        # `--update-aliases`, which failed the first real run on 2026-12-09).
+        assert "--update-version-aliases" in workflow
+        assert "--update-aliases=" not in workflow
         assert "previous" in workflow
+        assert 'if [ "$version" = "$TARGET" ]' in workflow
+        assert 'if [ -n "$PREVIOUS" ] && [ "$version" = "$PREVIOUS" ]' in workflow
+
+    def test_rotation_reuses_a_key_an_interrupted_run_created(self):
+        workflow = self._WORKFLOW.read_text(encoding="utf-8")
+        # A re-run after a partial run (key generated, roll never happened) must
+        # finish that rotation instead of generating a third key and stranding
+        # the key the services still use.
+        assert "steps.plan.outputs.interrupted != 'true'" in workflow
+        assert "versionAliases.previous" in workflow
 
     def test_rotation_skips_when_tier_one_is_disabled(self):
         workflow = self._WORKFLOW.read_text(encoding="utf-8")
