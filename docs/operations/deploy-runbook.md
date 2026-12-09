@@ -161,3 +161,23 @@ attribute.
 - The structural contract is pinned by
   `packages/core/tests/test_cloudbuild_guard.py` (no `gcloud run deploy`; every
   step guarded; `_ALLOW_TRIGGER_DEPLOY` defaults to `"false"`).
+
+## In-app users: deploy before opening sign-in (ADR-0016)
+
+Authorisation moved from the Terraform IAP allowlist into the application. The
+two changes ship separately so there is no window where an unknown account can
+act:
+
+1. **Merge the code first** (this PR). `app_open_sign_in` is still `false`, so
+   IAP only admits the current `app_allowed_members`. The deploy seeds the
+   bootstrap users from the already-public `app_allowed_members` (first admin,
+   the rest reviewers) plus the post-deploy Playwright service account as a
+   reviewer. Confirm a current tester signs in and the Users page works.
+2. **Then the owner applies Terraform.** Staging sets `app_open_sign_in = true`,
+   replacing the per-email IAP bindings with `allAuthenticatedUsers`. After that
+   any authenticated Google account reaches the UI and the app decides
+   authorisation. New testers are added on the Users page or by approving a
+   request.
+
+Reverting is `app_open_sign_in = false` plus an apply. Procedure:
+`docs/operations/adding-a-tester.md`.
