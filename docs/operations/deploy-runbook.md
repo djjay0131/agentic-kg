@@ -168,16 +168,22 @@ Authorisation moved from the Terraform IAP allowlist into the application. The
 two changes ship separately so there is no window where an unknown account can
 act:
 
-1. **Merge the code first** (this PR). `app_open_sign_in` is still `false`, so
-   IAP only admits the current `app_allowed_members`. The deploy seeds the
-   bootstrap users from the already-public `app_allowed_members` (first admin,
-   the rest reviewers) plus the post-deploy Playwright service account as a
-   reviewer. Confirm a current tester signs in and the Users page works.
-2. **Then the owner applies Terraform.** Staging sets `app_open_sign_in = true`,
-   replacing the per-email IAP bindings with `allAuthenticatedUsers`. After that
-   any authenticated Google account reaches the UI and the app decides
-   authorisation. New testers are added on the Users page or by approving a
-   request.
+1. **Owner: apply Terraform with sign-in still closed.** Run the apply with
+   `app_open_sign_in = false` (e.g. `-var='app_open_sign_in=false'`) so the API
+   env (`APP_ADMIN_BOOTSTRAP`, `APP_BOOTSTRAP_REVIEWERS`, `AUTH_MACHINE_ROLE`)
+   is installed while IAP still admits only `app_allowed_members`. The API seeds
+   those emails (first admin, the rest reviewers) plus the post-deploy
+   Playwright service account as a reviewer. Confirm a current tester signs in
+   and the Users page works. This can run on the PR branch before merge or
+   immediately after.
+2. **Merge the code.** Enforcement is live and the bootstrap users already
+   exist. If the code merges before the env apply, the app fails closed (403 for
+   anyone with no `AppUser`) until that apply completes — a lockout, never an
+   open door.
+3. **Owner: apply again with `app_open_sign_in = true`** (staging.tfvars). This
+   replaces the per-email IAP bindings with `allAuthenticatedUsers`; the app then
+   decides authorisation. New testers are added on the Users page or by
+   approving a request.
 
 Reverting is `app_open_sign_in = false` plus an apply. Procedure:
 `docs/operations/adding-a-tester.md`.
