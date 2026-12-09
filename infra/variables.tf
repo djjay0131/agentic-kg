@@ -169,10 +169,48 @@ variable "app_allowed_members" {
     Humans allowed through IAP, as IAM member strings ("user:email",
     "group:...", "domain:..."). Each member gets roles/iap.httpsResourceAccessor
     on the UI Cloud Run service only (project-level IAP grants are deliberately
-    avoided). Adding a tester is one entry plus an apply.
+    avoided). Used only when `app_open_sign_in = false`; with it true the
+    per-email bindings are replaced by allAuthenticatedUsers (ADR-0016). When
+    `app_admin_bootstrap` is empty, these emails are also the bootstrap set (the
+    first becomes admin, the rest reviewer).
   EOT
   type        = list(string)
   default     = ["user:djjay@vt.edu"]
+}
+
+variable "app_open_sign_in" {
+  description = <<-EOT
+    When true, grant roles/iap.httpsResourceAccessor on the UI Cloud Run service
+    to allAuthenticatedUsers instead of the per-email `app_allowed_members`
+    list. IAP still authenticates every request; the application decides
+    authorisation from the in-app user store (ADR-0016). Default false keeps the
+    per-email allowlist exactly as before, so the change is reversible.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "app_admin_bootstrap" {
+  description = <<-EOT
+    Emails the API ensures exist as active admins on startup (idempotent,
+    audited as `bootstrap`; never demotes an existing admin). Default empty.
+    This is data, not an IAM change. When empty and `app_open_sign_in = true`,
+    staging derives the bootstrap set from the already-public
+    `app_allowed_members` (first entry admin) so no new personal email is
+    committed.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
+variable "app_bootstrap_reviewers" {
+  description = <<-EOT
+    Extra emails the API seeds as active reviewers on startup. Used to migrate
+    existing testers and the post-deploy Playwright service account (which
+    Terraform appends automatically when app_iap_enabled is true).
+  EOT
+  type        = list(string)
+  default     = []
 }
 
 # GitHub
