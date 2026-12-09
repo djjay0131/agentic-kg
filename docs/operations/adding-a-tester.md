@@ -70,32 +70,35 @@ If the first `app_iap_enabled = true` apply stops at the UI service, the owner
 must also enable IAP once in the Cloud Run console and re-run the apply; see
 ADR-0012's owner-bootstrap section.
 
-## Deployment order (safe)
+## Deployment order (bootstrap first, open sign-in last)
 
-The code and the IAP change are deliberately split so the app never opens to
-unknown accounts before authorisation is live. There are **two Terraform
-states** to install, and the bootstrap users arrive with the *first* one, while
-sign-in is still closed:
+The bootstrap env and the IAP change are deliberately split so the app never
+opens to unknown accounts before authorisation is live, and so a code deploy
+never precedes its env. `app_open_sign_in` is **false in this change**:
+opening sign-in is a separate one-line follow-up PR after the users exist, so
+the plan from this branch destroys zero per-email IAP bindings.
 
-1. **Owner: apply Terraform with sign-in still closed.** Run the Terraform
-   workflow (or `terraform apply`) with `app_open_sign_in = false` — for example
-   `-var='app_open_sign_in=false'` even though staging.tfvars now says `true`.
-   This installs the API env (`APP_ADMIN_BOOTSTRAP`, `APP_BOOTSTRAP_REVIEWERS`,
-   `AUTH_MACHINE_ROLE`) while IAP still admits only `app_allowed_members`. The
-   API seeds those emails (first admin, rest reviewers) plus the Playwright e2e
-   service account as a reviewer. Verify a current tester signs in and the Users
-   page works. This apply can be run on the PR branch **before** merge, or
-   immediately after.
-2. **Merge the code.** Enforcement is now live and the bootstrap users already
-   exist, so current testers are not locked out. (If the code merges before the
-   env apply, the app fails **closed** — everyone without an `AppUser` gets
-   `403` — until that apply completes. That is a temporary lockout, never an open
-   door.)
-3. **Owner: apply again with `app_open_sign_in = true`** (staging.tfvars already
-   has it). This replaces the per-email IAP bindings with
-   `allAuthenticatedUsers`. IAP now lets any authenticated Google account reach
-   the UI; the app's user store decides what they may do. New testers arrive via
-   the Users page or an approved request.
+1. **Orchestrator dispatches a Terraform apply from the PR branch; owner
+   approves.** The API service receives the env (`APP_ADMIN_BOOTSTRAP`,
+   `APP_BOOTSTRAP_REVIEWERS`, `AUTH_MACHINE_ROLE`) while it still runs the
+   **master image** (which ignores the new vars). IAP still admits only
+   `app_allowed_members`. The API service's image is in Terraform
+   `ignore_changes` (`infra/main.tf:823`, `template[0].containers[0].image`), so
+   this apply does not roll the image back or forward.
+2. **Merge the code.** The deploy seeds the users at startup (first bootstrap
+   admin, the rest reviewers, plus the Playwright e2e service account), so
+   current testers are not locked out. If the code does deploy before the env
+   apply, the API does not silently refuse everyone: with an empty store and no
+   bootstrap source it logs one ERROR line and returns
+   `503 authorisation_not_bootstrapped`, and `/ready` reports
+   `authorisation_bootstrapped: false` — a deploy problem, not a per-user
+   `403`. (A deployment that already carries an authorisation source seeds from
+   `APP_ALLOWED_MEMBERS` if present.)
+3. **Follow-up PR: set `app_open_sign_in = true`, apply, owner approves.** This
+   replaces the per-email IAP bindings with `allAuthenticatedUsers`. IAP now
+   lets any authenticated Google account reach the UI; the app's user store
+   decides what they may do. New testers arrive via the Users page or an
+   approved request.
 
 To revert, set `app_open_sign_in = false` and apply: the per-email
 `app_allowed_members` bindings replace `allAuthenticatedUsers` again.
@@ -120,9 +123,13 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "$API_URL/health"
 - `check_api_key` does the same from inside GCP.
 - CI smoke/E2E mints the token with `token_format: id_token` and passes it as
   `STAGING_ID_TOKEN`.
-- A machine caller (no IAP assertion, a Cloud Run ID token) is treated as a
-  `reviewer` for the read/workflow endpoints those jobs already use; it can
-  never manage users.
+- A machine caller (no IAP assertion, a Cloud Run ID token) is a `viewer` by
+  default. It may use only the explicit `MACHINE_ALLOWED_ROUTES` set
+  (`POST /api/search`, `POST /api/agents/workflows`,
+  `DELETE /api/agents/workflows/{run_id}`). Every human-decision route —
+  review, research gates, workflow checkpoint decisions and retries, all of
+  `/api/admin/**`, access-request approve/deny — returns `403 human_required`
+  to it whatever its role. It can never approve anything.
 - `GET /api/auth/check` still requires `X-API-Key` (ADR-0007), independent of
   the human identity.
 
@@ -137,4 +144,5 @@ curl -fsS -H "Authorization: Bearer $TOKEN" "$API_URL/health"
 | Sidebar shows "Not signed in" / `401 IAP authentication required` | The UI proxy never received an IAP assertion, or the second hop dropped it. Search the UI logs for `[iap-proxy]` (header **names**, never values) and the API logs for a missing assertion. The proxy forwards the assertion under both `x-goog-iap-jwt-assertion` and `x-iap-jwt-assertion`. |
 | `401 invalid IAP assertion` | The forwarded assertion's audience does not match `IAP_AUDIENCE` on the API. The API logs the reason plus the token's `aud`/`iss` (never the token). Correct the UI service name/region, or set `IAP_AUDIENCE_ALIASES`. |
 | `503 user store unavailable` | Neo4j is unreachable; authorisation fails closed. Check `/ready`. |
+| `503 authorisation_not_bootstrapped` | Code deployed before the bootstrap env apply: the store is empty and no source is configured. Apply the Terraform env from the branch (step 1), then merge. `/ready` reports `authorisation_bootstrapped: false`. |
 | Rollout fails for the API health probe | A rotation workflow ran before the API was redeployed with the IAM binding; re-run it. |

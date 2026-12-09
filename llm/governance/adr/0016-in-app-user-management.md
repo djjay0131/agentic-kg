@@ -80,11 +80,26 @@ application decides who is authorised and with which role.
    <https://cloud.google.com/iap/docs/managing-access#public_access>. IAP still
    authenticates every request; the app decides authorisation.
 
-6. **Deployment order is safe.** The enforcement code deploys on merge while the
-   IAP allowlist is still in place, so only current testers can reach the app and
-   the seeded admins work immediately. IAP is opened to
-   `allAuthenticatedUsers` only on the owner-approved Terraform apply after that
-   deploy. The runbook records this order.
+6. **Deployment order is safe.** The bootstrap env arrives with an owner-
+   approved Terraform apply that can take days, so it is applied **before** the
+   code: the apply runs from the PR branch while the API still serves the master
+   image (the API service image is in Terraform `ignore_changes`,
+   `infra/main.tf:823`). Sign-in stays closed (`app_open_sign_in = false`), so
+   that apply destroys zero per-email IAP bindings. The code then merges and
+   seeds the users at startup. If the code deploys before the env apply, an
+   empty store with no bootstrap source returns
+   `503 authorisation_not_bootstrapped` (a deploy problem, shown by `/ready` as
+   `authorisation_bootstrapped: false`), never a silent per-user `403`. Opening
+   sign-in is a separate one-line follow-up after the users exist. The runbook
+   records this order.
+
+7. **Approvals are human decisions.** Every rule in the route table carries an
+   explicit `human_required` marker. Review decisions (`decided_by`), research
+   gates, workflow checkpoint decisions, gate-step retries, and all of
+   `/api/admin/**` and access-request approve/deny are `human_required`: a
+   machine caller is refused with `403 human_required` whatever its role. A
+   machine caller defaults to `viewer` and may use only the reviewed,
+   explicitly-listed `MACHINE_ALLOWED_ROUTES` mutating set.
 
 ### Endpoints
 
@@ -131,8 +146,10 @@ puts per-person roles in version control without an audit trail in the product.
   is the only authorisation boundary, so a bug in the user store is a security
   bug. The API therefore fails closed (`503`) when the store is unreachable.
 - The machine-caller path (a Cloud Run IAM-authenticated service with no IAP
-  assertion) is trusted as a reviewer for the read/workflow endpoints those
-  jobs already use; it is never granted user management.
+  assertion) defaults to `viewer`; its only mutating access is the explicit
+  `MACHINE_ALLOWED_ROUTES` set for calls those jobs actually make today. It is
+  refused every `human_required` route with `403 human_required` whatever its
+  role, and is never granted user management.
 
 ## Impacted Areas
 

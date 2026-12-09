@@ -80,6 +80,16 @@ Mutating-route mapping (method + path template → minimum role):
 The route table is the single source; a test enumerates the FastAPI app and
 fails if a route has no rule.
 
+Every rule also carries an explicit `human_required` marker. Routes that
+record or apply a human decision (`decided_by`, review approve/reject/resolve/
+assign, research gates, workflow checkpoint decisions, a gate-step retry) and
+everything under `/api/admin/**` and access-request approve/deny are
+`human_required`. A machine caller is refused such a route with
+`403 human_required`, whatever its role. A machine caller is a viewer by
+default and may use only the reviewed `MACHINE_ALLOWED_ROUTES` mutating set
+(today `POST /api/search`, `POST /api/agents/workflows`,
+`DELETE /api/agents/workflows/{run_id}`); every other mutating route is refused.
+
 ## Acceptance criteria
 
 - **AC-1** `AppUser`, `AccessRequest` and an append-only audit record exist in
@@ -104,7 +114,10 @@ fails if a route has no rule.
 - **AC-9** Terraform variable `app_open_sign_in` (default false) switches the
   IAP grant between per-email `app_allowed_members` and
   `allAuthenticatedUsers`; the per-email path still works when false. Staging
-  sets it true and bootstraps from the already-public `app_allowed_members`.
+  keeps it **false** in this change and bootstraps from the already-public
+  `app_allowed_members`; opening sign-in is a separate one-line follow-up PR
+  after the users exist, so this change's plan destroys zero per-email IAP
+  bindings.
 - **AC-10** UI: a "Request access" page for a signed-in but unauthorised Google
   account; an admin "Users" page (list/add/role/disable + pending requests);
   the sidebar shows the signed-in email and role and hides actions the role
@@ -128,9 +141,15 @@ fails if a route has no rule.
 
 ## Deployment order
 
-1. Merge the code (enforcement + seeded admins) while IAP is still allowlisted.
-   Only current testers can reach the app; they are bootstrapped into the store.
-2. Owner approves the next Terraform apply, which sets `app_open_sign_in = true`
-   and replaces the per-email IAP bindings with `allAuthenticatedUsers`.
-3. Any Google account may authenticate; the app authorises by `AppUser`.
-   New testers are added on the Users page or by approving a request.
+1. Orchestrator dispatches a Terraform apply from the PR branch; the owner
+   approves. The API service gets the bootstrap env while still running the
+   master image (which ignores it); the service image is in `ignore_changes`
+   (`infra/main.tf:823`), so the plan neither rolls the image nor destroys the
+   per-email IAP bindings (`app_open_sign_in = false`).
+2. Merge the code; the deploy seeds the users at startup. If the code deploys
+   before the env apply, an empty store with no bootstrap source returns
+   `503 authorisation_not_bootstrapped` (not a silent `403`) and `/ready` reports
+   `authorisation_bootstrapped: false`.
+3. Follow-up PR flips `app_open_sign_in = true`, applies, owner approves. Any
+   Google account may authenticate; the app authorises by `AppUser`. New testers
+   are added on the Users page or by approving a request.
