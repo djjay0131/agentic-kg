@@ -86,33 +86,36 @@ account that completes consent may reach the app and ask for access.</li>
 must also enable IAP once in the Cloud Run console and re-run the apply; see
 ADR-0012’s owner-bootstrap section.</p>
 
-<h2 id="deployment-order-safe">Deployment order (safe)</h2>
+<h2 id="deployment-order-bootstrap-first-open-sign-in-last">Deployment order (bootstrap first, open sign-in last)</h2>
 
-<p>The code and the IAP change are deliberately split so the app never opens to
-unknown accounts before authorisation is live. There are <strong>two Terraform
-states</strong> to install, and the bootstrap users arrive with the <em>first</em> one, while
-sign-in is still closed:</p>
+<p>The bootstrap env and the IAP change are deliberately split so the app never
+opens to unknown accounts before authorisation is live, and so a code deploy
+never precedes its env. <code class="language-plaintext highlighter-rouge">app_open_sign_in</code> is <strong>false in this change</strong>:
+opening sign-in is a separate one-line follow-up PR after the users exist, so
+the plan from this branch destroys zero per-email IAP bindings.</p>
 
 <ol>
-  <li><strong>Owner: apply Terraform with sign-in still closed.</strong> Run the Terraform
-workflow (or <code class="language-plaintext highlighter-rouge">terraform apply</code>) with <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> — for example
-<code class="language-plaintext highlighter-rouge">-var='app_open_sign_in=false'</code> even though staging.tfvars now says <code class="language-plaintext highlighter-rouge">true</code>.
-This installs the API env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>, <code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>,
-<code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>) while IAP still admits only <code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The
-API seeds those emails (first admin, rest reviewers) plus the Playwright e2e
-service account as a reviewer. Verify a current tester signs in and the Users
-page works. This apply can be run on the PR branch <strong>before</strong> merge, or
-immediately after.</li>
-  <li><strong>Merge the code.</strong> Enforcement is now live and the bootstrap users already
-exist, so current testers are not locked out. (If the code merges before the
-env apply, the app fails <strong>closed</strong> — everyone without an <code class="language-plaintext highlighter-rouge">AppUser</code> gets
-<code class="language-plaintext highlighter-rouge">403</code> — until that apply completes. That is a temporary lockout, never an open
-door.)</li>
-  <li><strong>Owner: apply again with <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code></strong> (staging.tfvars already
-has it). This replaces the per-email IAP bindings with
-<code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. IAP now lets any authenticated Google account reach
-the UI; the app’s user store decides what they may do. New testers arrive via
-the Users page or an approved request.</li>
+  <li><strong>Orchestrator dispatches a Terraform apply from the PR branch; owner
+approves.</strong> The API service receives the env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>,
+<code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>, <code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>) while it still runs the
+<strong>master image</strong> (which ignores the new vars). IAP still admits only
+<code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The API service’s image is in Terraform
+<code class="language-plaintext highlighter-rouge">ignore_changes</code> (<code class="language-plaintext highlighter-rouge">infra/main.tf:823</code>, <code class="language-plaintext highlighter-rouge">template[0].containers[0].image</code>), so
+this apply does not roll the image back or forward.</li>
+  <li><strong>Merge the code.</strong> The deploy seeds the users at startup (first bootstrap
+admin, the rest reviewers, plus the Playwright e2e service account), so
+current testers are not locked out. If the code does deploy before the env
+apply, the API does not silently refuse everyone: with an empty store and no
+bootstrap source it logs one ERROR line and returns
+<code class="language-plaintext highlighter-rouge">503 authorisation_not_bootstrapped</code>, and <code class="language-plaintext highlighter-rouge">/ready</code> reports
+<code class="language-plaintext highlighter-rouge">authorisation_bootstrapped: false</code> — a deploy problem, not a per-user
+<code class="language-plaintext highlighter-rouge">403</code>. (A deployment that already carries an authorisation source seeds from
+<code class="language-plaintext highlighter-rouge">APP_ALLOWED_MEMBERS</code> if present.)</li>
+  <li><strong>Follow-up PR: set <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code>, apply, owner approves.</strong> This
+replaces the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. IAP now
+lets any authenticated Google account reach the UI; the app’s user store
+decides what they may do. New testers arrive via the Users page or an
+approved request.</li>
 </ol>
 
 <p>To revert, set <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> and apply: the per-email
@@ -138,9 +141,13 @@ curl <span class="nt">-fsS</span> <span class="nt">-H</span> <span class="s2">"A
   <li><code class="language-plaintext highlighter-rouge">check_api_key</code> does the same from inside GCP.</li>
   <li>CI smoke/E2E mints the token with <code class="language-plaintext highlighter-rouge">token_format: id_token</code> and passes it as
 <code class="language-plaintext highlighter-rouge">STAGING_ID_TOKEN</code>.</li>
-  <li>A machine caller (no IAP assertion, a Cloud Run ID token) is treated as a
-<code class="language-plaintext highlighter-rouge">reviewer</code> for the read/workflow endpoints those jobs already use; it can
-never manage users.</li>
+  <li>A machine caller (no IAP assertion, a Cloud Run ID token) is a <code class="language-plaintext highlighter-rouge">viewer</code> by
+default. It may use only the explicit <code class="language-plaintext highlighter-rouge">MACHINE_ALLOWED_ROUTES</code> set
+(<code class="language-plaintext highlighter-rouge">POST /api/search</code>, <code class="language-plaintext highlighter-rouge">POST /api/agents/workflows</code>,
+<code class="language-plaintext highlighter-rouge">DELETE /api/agents/workflows/{run_id}</code>). Every human-decision route —
+review, research gates, workflow checkpoint decisions and retries, all of
+<code class="language-plaintext highlighter-rouge">/api/admin/**</code>, access-request approve/deny — returns <code class="language-plaintext highlighter-rouge">403 human_required</code>
+to it whatever its role. It can never approve anything.</li>
   <li><code class="language-plaintext highlighter-rouge">GET /api/auth/check</code> still requires <code class="language-plaintext highlighter-rouge">X-API-Key</code> (ADR-0007), independent of
 the human identity.</li>
 </ul>
@@ -182,6 +189,10 @@ the human identity.</li>
     <tr>
       <td><code class="language-plaintext highlighter-rouge">503 user store unavailable</code></td>
       <td>Neo4j is unreachable; authorisation fails closed. Check <code class="language-plaintext highlighter-rouge">/ready</code>.</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">503 authorisation_not_bootstrapped</code></td>
+      <td>Code deployed before the bootstrap env apply: the store is empty and no source is configured. Apply the Terraform env from the branch (step 1), then merge. <code class="language-plaintext highlighter-rouge">/ready</code> reports <code class="language-plaintext highlighter-rouge">authorisation_bootstrapped: false</code>.</td>
     </tr>
     <tr>
       <td>Rollout fails for the API health probe</td>
