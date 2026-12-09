@@ -86,22 +86,33 @@ account that completes consent may reach the app and ask for access.</li>
 must also enable IAP once in the Cloud Run console and re-run the apply; see
 ADR-0012’s owner-bootstrap section.</p>
 
-<h2 id="deployment-order-safe-two-steps">Deployment order (safe, two steps)</h2>
+<h2 id="deployment-order-safe">Deployment order (safe)</h2>
 
 <p>The code and the IAP change are deliberately split so the app never opens to
-unknown accounts before authorisation is live:</p>
+unknown accounts before authorisation is live. There are <strong>two Terraform
+states</strong> to install, and the bootstrap users arrive with the <em>first</em> one, while
+sign-in is still closed:</p>
 
 <ol>
-  <li><strong>Merge the code first.</strong> <code class="language-plaintext highlighter-rouge">app_open_sign_in</code> is still <code class="language-plaintext highlighter-rouge">false</code>, so only the
-current testers can reach the UI. The enforcement code deploys and the
-bootstrap users (already-public <code class="language-plaintext highlighter-rouge">app_allowed_members</code> + the e2e service
-account) are seeded. Verify the current testers can sign in and the Users
-page works.</li>
-  <li><strong>Then the owner applies Terraform.</strong> Staging sets <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code>,
-which replaces the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. IAP
-now lets any authenticated Google account reach the UI; the app’s user store
-decides what they may do. New testers arrive via the Users page or an
-approved request.</li>
+  <li><strong>Owner: apply Terraform with sign-in still closed.</strong> Run the Terraform
+workflow (or <code class="language-plaintext highlighter-rouge">terraform apply</code>) with <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> — for example
+<code class="language-plaintext highlighter-rouge">-var='app_open_sign_in=false'</code> even though staging.tfvars now says <code class="language-plaintext highlighter-rouge">true</code>.
+This installs the API env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>, <code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>,
+<code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>) while IAP still admits only <code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The
+API seeds those emails (first admin, rest reviewers) plus the Playwright e2e
+service account as a reviewer. Verify a current tester signs in and the Users
+page works. This apply can be run on the PR branch <strong>before</strong> merge, or
+immediately after.</li>
+  <li><strong>Merge the code.</strong> Enforcement is now live and the bootstrap users already
+exist, so current testers are not locked out. (If the code merges before the
+env apply, the app fails <strong>closed</strong> — everyone without an <code class="language-plaintext highlighter-rouge">AppUser</code> gets
+<code class="language-plaintext highlighter-rouge">403</code> — until that apply completes. That is a temporary lockout, never an open
+door.)</li>
+  <li><strong>Owner: apply again with <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code></strong> (staging.tfvars already
+has it). This replaces the per-email IAP bindings with
+<code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. IAP now lets any authenticated Google account reach
+the UI; the app’s user store decides what they may do. New testers arrive via
+the Users page or an approved request.</li>
 </ol>
 
 <p>To revert, set <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> and apply: the per-email

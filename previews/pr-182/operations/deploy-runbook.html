@@ -220,16 +220,22 @@ two changes ship separately so there is no window where an unknown account can
 act:</p>
 
 <ol>
-  <li><strong>Merge the code first</strong> (this PR). <code class="language-plaintext highlighter-rouge">app_open_sign_in</code> is still <code class="language-plaintext highlighter-rouge">false</code>, so
-IAP only admits the current <code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The deploy seeds the
-bootstrap users from the already-public <code class="language-plaintext highlighter-rouge">app_allowed_members</code> (first admin,
-the rest reviewers) plus the post-deploy Playwright service account as a
-reviewer. Confirm a current tester signs in and the Users page works.</li>
-  <li><strong>Then the owner applies Terraform.</strong> Staging sets <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code>,
-replacing the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. After that
-any authenticated Google account reaches the UI and the app decides
-authorisation. New testers are added on the Users page or by approving a
-request.</li>
+  <li><strong>Owner: apply Terraform with sign-in still closed.</strong> Run the apply with
+<code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> (e.g. <code class="language-plaintext highlighter-rouge">-var='app_open_sign_in=false'</code>) so the API
+env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>, <code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>, <code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>)
+is installed while IAP still admits only <code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The API seeds
+those emails (first admin, the rest reviewers) plus the post-deploy
+Playwright service account as a reviewer. Confirm a current tester signs in
+and the Users page works. This can run on the PR branch before merge or
+immediately after.</li>
+  <li><strong>Merge the code.</strong> Enforcement is live and the bootstrap users already
+exist. If the code merges before the env apply, the app fails closed (403 for
+anyone with no <code class="language-plaintext highlighter-rouge">AppUser</code>) until that apply completes — a lockout, never an
+open door.</li>
+  <li><strong>Owner: apply again with <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code></strong> (staging.tfvars). This
+replaces the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>; the app then
+decides authorisation. New testers are added on the Users page or by
+approving a request.</li>
 </ol>
 
 <p>Reverting is <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> plus an apply. Procedure:
