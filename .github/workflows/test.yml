@@ -82,3 +82,19 @@ jobs:
         run: |
           echo "## Test Results" >> $GITHUB_STEP_SUMMARY
           echo "Tests completed. Check the logs above for details." >> $GITHUB_STEP_SUMMARY
+
+  ui-unit:
+    # ADR-0016: pure role/access logic behind the request-access and Users
+    # pages. No npm install: Node's built-in test runner and type stripping are
+    # enough for the dependency-free helper module.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run UI unit tests
+        run: npm --prefix packages/ui run test:unit
