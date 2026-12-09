@@ -14,6 +14,17 @@ API_KEY_PLACEHOLDER = "unset-seed-not-an-api-key"
 AUTH_MODE_DEV = "dev"
 AUTH_MODE_IAP = "iap"
 
+#: The most a machine caller can be. User management stays a human action.
+_MACHINE_ROLE_CEILING = "reviewer"
+
+
+def _machine_role(value: str) -> str:
+    """Clamp the machine role to viewer/reviewer (never admin)."""
+    role = (value or "").strip().lower()
+    if role in {"viewer", _MACHINE_ROLE_CEILING}:
+        return role
+    return _MACHINE_ROLE_CEILING
+
 
 def _auth_mode() -> str:
     """Return the configured human-auth mode, failing closed on typos."""
@@ -52,6 +63,12 @@ class APIConfig:
     # is the UI Cloud Run service's IAP audience; the UI server forwards the
     # user's assertion to the private API.
     iap_audience: str = field(default_factory=lambda: os.getenv("IAP_AUDIENCE", "").strip())
+    # ADR-0016: a private-API machine caller (a Cloud Run IAM-authenticated
+    # service with no IAP assertion) may read and run workflows, but never
+    # manage users. Admin is deliberately not a permitted value.
+    machine_role: str = field(
+        default_factory=lambda: _machine_role(os.getenv("AUTH_MACHINE_ROLE", "reviewer"))
+    )
     # Read-only canonical projection router. Off by default: every
     # /api/canonical/* route returns 404 unless this is enabled (ADR-0005).
     canonical_api_enabled: bool = field(

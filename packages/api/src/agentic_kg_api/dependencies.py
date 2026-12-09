@@ -15,6 +15,15 @@ from agentic_kg.knowledge_graph.review_items import (
 from agentic_kg.knowledge_graph.search import SearchService, get_search_service
 from fastapi import Depends, Header, HTTPException
 
+# Human identity and role authorisation live in ``authorisation`` (ADR-0016);
+# re-exported here so routers keep importing one dependency module.
+from agentic_kg_api.authorisation import (  # noqa: E402, F401
+    CurrentUser,
+    current_user,
+    get_user_store,
+    require_role,
+)
+
 logger = logging.getLogger(__name__)
 
 _repository: Optional[Neo4jRepository] = None
@@ -190,7 +199,10 @@ def reset_dependencies() -> None:
     _agent_output_store = None
     from agentic_kg.knowledge_graph.review_queue import reset_review_queue_service
 
+    from agentic_kg_api.authorisation import reset_user_store
+
     reset_review_queue_service()
+    reset_user_store()
 
 
 def require_api_key(
@@ -216,65 +228,6 @@ def require_api_key(
     supplied = x_api_key or ""
     if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
-
-
-def current_user(
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-ID"),
-    iap_assertion: Optional[str] = Header(default=None, alias="x-goog-iap-jwt-assertion"),
-    iap_assertion_alias: Optional[str] = Header(
-        default=None, alias="x-iap-jwt-assertion"
-    ),
-) -> str:
-    """Return the verified human identity for a decision (ADR-0012).
-
-    ``AUTH_MODE=iap`` is the staging/default posture: the request must carry a
-    signed IAP assertion whose audience is this deployment's IAP resource, and
-    the returned value is the verified email. There is deliberately **no**
-    ``X-User-ID`` fallback in this mode, so an unauthenticated header cannot
-    impersonate a human.
-
-    ``AUTH_MODE=dev`` is the local-only escape hatch: it accepts the historical
-    ``X-User-ID`` header. The default mode is ``dev`` so existing local tests
-    and development keep working; staging sets ``AUTH_MODE=iap`` in Terraform.
-
-    A missing audience in iap mode is a server misconfiguration and fails
-    closed with 503, never open.
-    """
-    from agentic_kg_api.config import AUTH_MODE_DEV, get_api_config
-    from agentic_kg_api.iap import IapAuthError, verify_iap_jwt
-
-    config = get_api_config()
-
-    if config.auth_mode == AUTH_MODE_DEV:
-        if not x_user_id or not x_user_id.strip():
-            raise HTTPException(
-                status_code=401,
-                detail="no verified identity (dev mode requires X-User-ID)",
-            )
-        return x_user_id.strip()
-
-    # Any non-dev mode is iap (config normalises unknown values to iap).
-    if not config.iap_audience:
-        raise HTTPException(status_code=503, detail="auth not configured")
-    # ``x-iap-jwt-assertion`` is a transport alias the UI proxy sets beside the
-    # canonical IAP header. Some intermediate platforms/proxies drop
-    # ``x-goog-*`` headers; the alias carries the same signed JWT, which is
-    # still fully verified below, so it grants no additional trust.
-    assertion = iap_assertion or iap_assertion_alias
-    if not assertion:
-        # The UI proxy should always forward this header. Log its absence in
-        # IAP mode so an edge/proxy regression is visible server-side; header
-        # values (and the token) are never logged.
-        logger.warning(
-            "IAP mode request reached the API without an IAP assertion header "
-            "(x-goog-iap-jwt-assertion or x-iap-jwt-assertion)"
-        )
-        raise HTTPException(status_code=401, detail="IAP authentication required")
-    try:
-        return verify_iap_jwt(assertion, config.iap_audience)
-    except IapAuthError:
-        logger.info("rejected an invalid IAP assertion")
-        raise HTTPException(status_code=401, detail="invalid IAP assertion")
 
 
 def require_canonical_enabled() -> None:

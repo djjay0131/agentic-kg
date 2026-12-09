@@ -14,11 +14,12 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from agentic_kg.logging_config import get_logger, setup_logging
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from agentic_kg_api import __version__
+from agentic_kg_api.authorisation import enforce_authorisation, get_user_store
 from agentic_kg_api.config import get_api_config
 from agentic_kg_api.dependencies import (
     get_agent_outputs,
@@ -43,6 +44,7 @@ from agentic_kg_api.routers import (
     runs,
     search,
     topics,
+    users,
 )
 from agentic_kg_api.routers import methods as methods_router
 from agentic_kg_api.routers import models as models_router
@@ -113,6 +115,18 @@ async def _initialize_runtime() -> None:
     takes it off the startup critical path, which is what the 15-25 s "Loading"
     was dominated by after an idle scale-to-zero.
     """
+    # Seed the bootstrap admins/reviewers first: authorisation must work even if
+    # the LLM client or workflow runner fails to build. It is idempotent and
+    # never demotes an existing admin (ADR-0016).
+    try:
+        from agentic_kg.app_users import bootstrap_from_env
+
+        changed = bootstrap_from_env(get_user_store())
+        if changed:
+            logger.info("user bootstrap seeded %d account(s)", len(changed))
+    except Exception as e:  # noqa: BLE001 - never take the API down for bootstrap
+        logger.warning("user bootstrap failed: %s", e)
+
     try:
         from agentic_kg.extraction.llm_client import create_llm_client
 
@@ -196,6 +210,9 @@ app = FastAPI(
     description="API for research problem extraction and knowledge graph management",
     version=__version__,
     lifespan=lifespan,
+    # ADR-0016: authorise every HTTP request against the in-app user store.
+    # Routes the table does not classify fail closed unless they are public.
+    dependencies=[Depends(enforce_authorisation)],
 )
 
 # CORS
@@ -325,6 +342,9 @@ app.include_router(models_router.router)
 app.include_router(methods_router.router)
 app.include_router(canonical.router)
 app.include_router(runs.router)
+# In-app user management (ADR-0016): self-service identity + admin pages.
+app.include_router(users.router)
+app.include_router(users.admin_router)
 
 
 # Health and stats endpoints

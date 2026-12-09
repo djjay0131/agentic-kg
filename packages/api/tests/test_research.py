@@ -223,6 +223,9 @@ def test_no_assertion_is_401_in_iap_mode(client, iap_mode):
 
 
 def test_decision_records_the_verified_email(client, service, iap_mode):
+    from agentic_kg_api.authorisation import get_user_store
+
+    get_user_store().add_user("tester@vt.edu", "reviewer", actor="test")
     token = make_token(SIGNER, email="tester@vt.edu")
     response = client.post(
         "/api/research/gates/cycle-1/wf-1",
