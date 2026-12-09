@@ -5,15 +5,30 @@
 # push or PR.
 #
 # The key never leaves GCP and is never read here:
-#   1. pin the rotation Job at the current `job` image
-#   2. execute it under its own identity, which GENERATES the key and adds a
-#      version to EXPERIMENT_BROKER_TOKEN_SECRET
-#   3. roll the API service and the ingest Job onto the new `:latest` with a
+#   1. plan: read version metadata + the `previous` alias to tell a fresh
+#      rotation from a re-run that must finish an earlier one (see below)
+#   2. pin the rotation Job at the current `job` image
+#   3. execute it under its own identity, which GENERATES the key and adds a
+#      version to EXPERIMENT_BROKER_TOKEN_SECRET (skipped on such a re-run)
+#   4. point the `previous` alias at the superseded key (metadata only)
+#   5. roll the API service, ingest Job and broker onto the new `:latest` with a
 #      label stamp so a fresh revision/template resolves it
-#   4. disable the superseded versions (metadata only)
+#   6. disable the superseded versions, keeping only current + previous
 #
 # This workflow never generates, reads, pipes or prints a value. On failure it
 # stops before disabling anything, so a re-run can recover safely.
+#
+# Re-run semantics (the 2026-12-09 run generated a key, then failed at the alias
+# step with a bad flag, so it never rolled):
+#   - If the `previous` alias already points at the second-newest ENABLED
+#     version, the services are on the newest key; a run generates a new one and
+#     makes the old newest the previous key.
+#   - Otherwise a newer, un-rolled version exists (a prior failed run made it).
+#     The run REUSES that version as the current key, makes the version the
+#     services still use the previous key, and skips key generation. So after a
+#     re-run the broker verifies tokens signed with the current key (the reused
+#     one) and the previous key (the one live before the failed run), and no
+#     third key is created or stranded.
 
 name: Rotate Experiment Broker Token
 
@@ -74,6 +89,62 @@ jobs:
             echo "::notice title=Broker rotation skipped::Tier 1 is not enabled in $ENVIRONMENT (experiment_tier1_enabled = false); nothing to rotate."
           fi
 
+      # Decide whether this run generates a key or finishes an earlier one.
+      #
+      # A completed rotation leaves the `previous` alias on the *second-newest*
+      # ENABLED version (this workflow sets it that way, then keeps both). So:
+      #   alias == second-newest  -> services are consistent; the newest version
+      #                              is the live key and this run must make a new
+      #                              one. `previous` becomes that live key.
+      #   alias anywhere else     -> a version newer than the last roll exists:
+      #     (or absent)             a previous run generated it but stopped
+      #                              before the roll (the 2026-12-09 run). Reuse
+      #                              that key instead of adding a third; it
+      #                              becomes the current key and `previous`
+      #                              becomes the key the services still use.
+      # A single enabled version (only the Terraform seed on a fresh install) is
+      # never "interrupted": there is nothing to reuse, so generate the first key.
+      #
+      # This is metadata only: version numbers and the `previous` alias, never a
+      # value. It makes the workflow idempotent after a partial run and keeps the
+      # broker able to verify tokens signed with the current and previous keys.
+      - name: Plan the rotation (reuse a key an interrupted run already made)
+        id: plan
+        if: steps.enabled.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          versions() {
+            gcloud secrets versions list "$SECRET_ID" \
+              --project="$PROJECT_ID" --filter='state=ENABLED' \
+              --sort-by='~createTime' --format='value(name.basename())'
+          }
+          NEWEST="$(versions | sed -n '1p')"
+          SECOND="$(versions | sed -n '2p')"
+          ALIAS="$(gcloud secrets describe "$SECRET_ID" --project="$PROJECT_ID" \
+            --format='value(versionAliases.previous)' 2>/dev/null || true)"
+          if [ -z "$NEWEST" ]; then
+            echo "::error::$SECRET_ID has no ENABLED version"
+            exit 1
+          fi
+          if [ -n "$SECOND" ] && [ "$ALIAS" != "$SECOND" ]; then
+            # A version newer than the last roll is already enabled: reuse it.
+            INTERRUPTED=true
+            PREVIOUS="$SECOND"
+          else
+            # Consistent, or nothing to reuse (only the seed): generate a key.
+            INTERRUPTED=false
+            PREVIOUS="$NEWEST"
+          fi
+          {
+            echo "interrupted=$INTERRUPTED"
+            echo "previous=$PREVIOUS"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$INTERRUPTED" = "true" ]; then
+            echo "::notice title=Broker rotation resumes::$SECRET_ID version $NEWEST was generated by an earlier run but never rolled; reusing it (previous key: ${PREVIOUS:-none})."
+          else
+            echo "Current key is version $NEWEST; this run generates a new one (previous will be $PREVIOUS)."
+          fi
+
       - name: Pin the rotation Job at the current job image
         if: steps.enabled.outputs.enabled == 'true'
         run: |
@@ -86,7 +157,9 @@ jobs:
             --command=python --args=-m,agentic_kg.rotate_broker_token_gcp
 
       - name: Run the in-GCP rotation Job (generates and stores the key)
-        if: steps.enabled.outputs.enabled == 'true'
+        # Skipped when Plan found an un-rolled key to reuse; running it then would
+        # add a third version and drop the key the services are still using.
+        if: steps.enabled.outputs.enabled == 'true' && steps.plan.outputs.interrupted != 'true'
         run: |
           gcloud run jobs execute "agentic-kg-rotate-broker-token-$ENVIRONMENT" \
             --region="$REGION" --project="$PROJECT_ID" --wait
@@ -99,17 +172,22 @@ jobs:
         if: steps.enabled.outputs.enabled == 'true'
         run: |
           set -euo pipefail
-          PREVIOUS="$(gcloud secrets versions list "$SECRET_ID" \
+          TARGET="$(gcloud secrets versions list "$SECRET_ID" \
             --project="$PROJECT_ID" --filter='state=ENABLED' \
             --sort-by='~createTime' --format='value(name.basename())' \
-            | sed -n '2p')"
-          if [ -z "$PREVIOUS" ]; then
-            echo "::notice::no superseded broker key yet; no previous alias to set"
+            | sed -n '1p')"
+          PREVIOUS="${{ steps.plan.outputs.previous }}"
+          if [ -z "$TARGET" ]; then
+            echo "::error::$SECRET_ID has no ENABLED version"
+            exit 1
+          fi
+          if [ -z "$PREVIOUS" ] || [ "$PREVIOUS" = "$TARGET" ]; then
+            echo "::notice::no distinct previous broker key; no previous alias to set"
             exit 0
           fi
           gcloud secrets update "$SECRET_ID" --project="$PROJECT_ID" \
-            --update-aliases="previous=$PREVIOUS"
-          echo "Alias previous -> version $PREVIOUS (metadata only)."
+            --update-version-aliases="previous=$PREVIOUS"
+          echo "Alias previous -> version $PREVIOUS; current is $TARGET (metadata only)."
 
       - name: Roll the API, ingest Job and broker onto the new key
         if: steps.enabled.outputs.enabled == 'true'
@@ -135,17 +213,30 @@ jobs:
             echo "::notice::broker service is not deployed; skipped its roll"
           fi
 
-      # Keep the current and the previous version enabled so the alias stays
-      # resolvable; disable only versions older than the previous.
+      # Keep the current key (newest) and the previous key enabled so the alias
+      # stays resolvable; disable everything else, including a stale un-rolled
+      # version an interrupted run may have left behind.
       - name: Disable the superseded secret versions
         if: steps.enabled.outputs.enabled == 'true'
         run: |
           set -euo pipefail
+          TARGET="$(gcloud secrets versions list "$SECRET_ID" \
+            --project="$PROJECT_ID" --filter='state=ENABLED' \
+            --sort-by='~createTime' --format='value(name.basename())' \
+            | sed -n '1p')"
+          PREVIOUS="${{ steps.plan.outputs.previous }}"
           gcloud secrets versions list "$SECRET_ID" \
             --project="$PROJECT_ID" --filter='state=ENABLED' \
             --sort-by='~createTime' --format='value(name.basename())' \
-          | tail -n +3 \
           | while read -r version; do
+              if [ "$version" = "$TARGET" ]; then
+                echo "Keeping current $SECRET_ID version $version."
+                continue
+              fi
+              if [ -n "$PREVIOUS" ] && [ "$version" = "$PREVIOUS" ]; then
+                echo "Keeping previous $SECRET_ID version $version."
+                continue
+              fi
               gcloud secrets versions disable "$version" \
                 --secret="$SECRET_ID" --project="$PROJECT_ID"
               echo "Disabled superseded $SECRET_ID version $version."
@@ -159,4 +250,6 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- Environment: \`$ENVIRONMENT\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Reason: $REASON" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Resumed an interrupted run: \`${{ steps.plan.outputs.interrupted || 'n/a' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Previous key version: \`${{ steps.plan.outputs.previous || 'none' }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Status: complete" >> "$GITHUB_STEP_SUMMARY"
