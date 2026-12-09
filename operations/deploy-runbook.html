@@ -212,3 +212,40 @@ Terraform-managed names.</li>
 <code class="language-plaintext highlighter-rouge">packages/core/tests/test_cloudbuild_guard.py</code> (no <code class="language-plaintext highlighter-rouge">gcloud run deploy</code>; every
 step guarded; <code class="language-plaintext highlighter-rouge">_ALLOW_TRIGGER_DEPLOY</code> defaults to <code class="language-plaintext highlighter-rouge">"false"</code>).</li>
 </ul>
+
+<h2 id="in-app-users-bootstrap-first-then-merge-then-open-sign-in-adr-0016">In-app users: bootstrap first, then merge, then open sign-in (ADR-0016)</h2>
+
+<p>Authorisation moved from the Terraform IAP allowlist into the application.
+<code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> in this change, so the per-email IAP bindings stay
+exactly as they are; opening sign-in is a <strong>separate one-line follow-up PR</strong>
+after the users exist. The order is deliberate because the bootstrap env only
+arrives with a Terraform apply, and the owner’s approval can take days.</p>
+
+<ol>
+  <li><strong>Apply Terraform from the PR branch, with sign-in still closed.</strong> The
+orchestrator dispatches the Terraform apply from <code class="language-plaintext highlighter-rouge">feat/in-app-users</code>; the
+owner approves. This installs the API env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>,
+<code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>, <code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>) while the API still runs the
+<strong>master image</strong>, which ignores the new vars. IAP still admits only
+<code class="language-plaintext highlighter-rouge">app_allowed_members</code>, and because <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> the plan
+destroys <strong>zero</strong> per-email IAP bindings. The API service’s image is in
+Terraform <code class="language-plaintext highlighter-rouge">ignore_changes</code> (<code class="language-plaintext highlighter-rouge">infra/main.tf:823</code>,
+<code class="language-plaintext highlighter-rouge">template[0].containers[0].image</code>), so an apply from the branch neither rolls
+the image back nor forward.</li>
+  <li><strong>Merge the code.</strong> The deploy seeds the bootstrap users at startup
+(<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code> first-entry admin, <code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code> the rest,
+plus the Playwright service account as a reviewer). Enforcement is live and
+the users already exist, so no current tester is locked out. If the code is
+deployed <em>before</em> the env apply, the API does <strong>not</strong> silently refuse
+everyone: with an empty store and no bootstrap source it logs one ERROR line
+and returns <code class="language-plaintext highlighter-rouge">503 authorisation_not_bootstrapped</code>, and <code class="language-plaintext highlighter-rouge">/ready</code> reports
+<code class="language-plaintext highlighter-rouge">authorisation_bootstrapped: false</code>, so the Runs/health surfaces show a deploy
+problem rather than a per-user <code class="language-plaintext highlighter-rouge">403</code>.</li>
+  <li><strong>Follow-up PR: set <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code>, apply, owner approves.</strong> This
+replaces the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>; any Google
+account can then authenticate and the app decides authorisation. New testers
+are added on the Users page or by approving a request.</li>
+</ol>
+
+<p>Reverting is <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> plus an apply. Procedure:
+<code class="language-plaintext highlighter-rouge">docs/operations/adding-a-tester.md</code>.</p>
