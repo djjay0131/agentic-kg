@@ -14,6 +14,12 @@ Status key: **VERIFIED** (shipped + all four gates pass) · **IMPLEMENTED** (bui
 
 Every spec that has reached SPECIFIED or beyond. Newest first within each theme.
 
+### Access + operations
+
+| # | Feature | Status | One-liner |
+|---|---------|--------|-----------|
+| T79 | [In-app user management](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/in-app-users.md) | IMPLEMENTED | IAP authenticates; the app authorises (viewer/reviewer/admin), records an append-only audit trail, and lets an admin add/remove testers or approve access requests. Replaces the Terraform allowlist (ADR-0016). |
+
 ### Entity expansion arc — E-1..E-8 + orchestration
 
 | # | Feature | Status | One-liner |

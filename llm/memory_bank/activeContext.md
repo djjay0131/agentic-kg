@@ -7,6 +7,35 @@ Last updated: 2026-12-07
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## In-app user management: roles replace the IAP allowlist (2026-12-09, T79)
+
+`feat/in-app-users` (ADR-0016, spec `llm/features/in-app-users.md`) moves staging
+authorisation from Terraform's per-email IAP allowlist into the application. IAP
+still authenticates every request (ADR-0012 transport unchanged); the app decides
+who is authorised and with which role.
+
+- **Data model** in the Neo4j application namespace (never canonical, never a
+  KGCS candidate): `App__User`, `App__AccessRequest`, append-only
+  `App__UserAudit`. Email is normalised and unique; at most one pending request
+  per email; schema version 9 adds the constraints via `SchemaManager`.
+- **Roles** viewer < reviewer < admin, enforced server-side by one global
+  FastAPI dependency and an explicit route table. An unauthorised verified IAP
+  identity gets `403 not_authorised` everywhere except `/api/me`,
+  `/api/auth/me`, `/api/access-requests*`. Store down → `503`. Last-admin and
+  self-demotion guards → `409`. `AUTH_MODE=dev` still maps `X-User-ID` to an
+  admin; machine callers (Cloud Run ID token, no IAP assertion) are capped at
+  reviewer.
+- **Endpoints**: `GET /api/me`, `POST /api/access-requests`, and admin
+  `/api/admin/users` + `/api/admin/access-requests`.
+- **Bootstrap without committing emails**: Terraform passes
+  `APP_ADMIN_BOOTSTRAP` / `APP_BOOTSTRAP_REVIEWERS`; staging derives them from
+  the already-public `app_allowed_members` and always seeds the Playwright e2e
+  service account as a reviewer. Bootstrap is idempotent, audited, never demotes.
+- **IAP** gains `app_open_sign_in` (staging true): `allAuthenticatedUsers`
+  replaces the per-email grant; the per-email path still works when false.
+  Deployment order is code first (allowlist intact), then the owner apply opens
+  sign-in. Runbook: `docs/operations/adding-a-tester.md`.
+
 ## Slow-starting worker + retryable dispatch failure (2026-12-07, T75)
 
 `fix/dispatch-watchdog-late-worker` fixes the staging run e3c5d87e: a

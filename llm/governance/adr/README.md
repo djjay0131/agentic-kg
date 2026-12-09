@@ -36,3 +36,4 @@ individually numbered here.
 | [0013](0013-gate-agreement-evidence.md) | Gate agreement evidence and evidence-based autonomy criteria | Proposed |
 | [0014](0014-real-experiment-tiers.md) | Real experiment tiers: brokered model access and curated datasets | Proposed |
 | [0015](0015-split-staging-deploy-approvals.md) | Gate infrastructure and key rotation, not routine staging deploys | Proposed |
+| [0016](0016-in-app-user-management.md) | In-app user management replaces the hand-kept staging IAP allowlist | Proposed |
