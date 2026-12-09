@@ -624,11 +624,12 @@ resource "google_cloud_run_v2_service" "api" {
         value = join(",", compact(local.app_bootstrap_reviewer_emails))
       }
 
-      # A private-API machine caller may read and run workflows, never manage
-      # users. The ceiling is enforced in the app (config.py).
+      # A private-API machine caller is a viewer by default; its only mutating
+      # access is the explicit MACHINE_ALLOWED_ROUTES set in the app
+      # (authorisation.py) and it can never perform a human-decision route.
       env {
         name  = "AUTH_MACHINE_ROLE"
-        value = "reviewer"
+        value = "viewer"
       }
 
       # GCP config for Cloud Run Jobs trigger

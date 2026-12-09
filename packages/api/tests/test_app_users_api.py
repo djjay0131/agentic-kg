@@ -270,6 +270,30 @@ def test_machine_caller_is_allowed_reads_but_not_admin(client, iap_mode):
     assert client.get("/api/stats", headers=machine).status_code != 401
     forbidden = client.get("/api/admin/users", headers=machine)
     assert forbidden.status_code == 403
+    # Admin is a human-decision surface: the machine is refused by the marker,
+    # not merely by the admin role check (ADR-0012/ADR-0016).
+    assert forbidden.json()["detail"]["code"] == "human_required"
+
+
+def test_machine_caller_is_refused_a_review_decision(client, iap_mode):
+    _seed()
+    response = client.post(
+        "/api/review/not-a-real-id",
+        headers={"authorization": "Bearer a-machine-token"},
+        json={"decision": "approve"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "human_required"
+
+
+def test_empty_store_without_bootstrap_is_503_not_silent_403(client, iap_mode):
+    # Deployment ordering guard: code deployed before the bootstrap env apply.
+    # The store is empty and no bootstrap source is set, so a real owner must
+    # see a deploy problem (503), never a silent 403 lockout.
+    response = client.get("/api/stats", headers=_auth("owner@vt.edu"))
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "authorisation_not_bootstrapped"
+    assert response.json()["detail"]["code"] != "not_authorised"
 
 
 def test_dev_mode_x_user_id_is_an_admin(client, monkeypatch):
@@ -283,3 +307,55 @@ def test_dev_mode_x_user_id_is_an_admin(client, monkeypatch):
 def test_get_user_store_is_the_seeded_store(client, iap_mode):
     store = _seed()
     assert get_user_store() is store
+
+
+def _clear_bootstrap_env(monkeypatch):
+    from agentic_kg.app_users import LEGACY_ALLOWED_MEMBERS_ENV
+
+    monkeypatch.delenv("APP_ADMIN_BOOTSTRAP", raising=False)
+    monkeypatch.delenv("APP_BOOTSTRAP_REVIEWERS", raising=False)
+    monkeypatch.delenv(LEGACY_ALLOWED_MEMBERS_ENV, raising=False)
+
+
+def test_ensure_bootstrapped_reports_false_with_no_source(monkeypatch):
+    from agentic_kg.app_users import (
+        InMemoryUserStore,
+        ensure_authorisation_bootstrapped,
+    )
+
+    _clear_bootstrap_env(monkeypatch)
+    store = InMemoryUserStore()
+    assert ensure_authorisation_bootstrapped(store) is False
+    assert store.list_users() == []
+
+
+def test_legacy_source_seeds_when_no_bootstrap_env(monkeypatch):
+    from agentic_kg.app_users import (
+        LEGACY_ALLOWED_MEMBERS_ENV,
+        InMemoryUserStore,
+        ensure_authorisation_bootstrapped,
+    )
+
+    _clear_bootstrap_env(monkeypatch)
+    monkeypatch.setenv(
+        LEGACY_ALLOWED_MEMBERS_ENV, "Owner@Example.com, Tester@Example.com"
+    )
+    store = InMemoryUserStore()
+    assert ensure_authorisation_bootstrapped(store) is True
+    assert store.get_user("owner@example.com").role == "admin"
+    assert store.get_user("tester@example.com").role == "reviewer"
+
+
+def test_explicit_bootstrap_seeds_when_store_is_empty(monkeypatch):
+    from agentic_kg.app_users import (
+        InMemoryUserStore,
+        ensure_authorisation_bootstrapped,
+    )
+
+    _clear_bootstrap_env(monkeypatch)
+    monkeypatch.setenv("APP_ADMIN_BOOTSTRAP", "owner@example.com")
+    monkeypatch.setenv("APP_BOOTSTRAP_REVIEWERS", "tester@example.com")
+    store = InMemoryUserStore()
+    assert ensure_authorisation_bootstrapped(store) is True
+    assert store.get_user("owner@example.com").role == "admin"
+    assert store.get_user("tester@example.com").role == "reviewer"

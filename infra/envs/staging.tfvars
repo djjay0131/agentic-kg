@@ -62,10 +62,16 @@ agent_graph_source = "legacy"
 # UI Cloud Run service and authenticates every request; the APPLICATION now
 # decides who is authorised and with which role (in-app users).
 #
-# app_open_sign_in = true grants roles/iap.httpsResourceAccessor to
-# allAuthenticatedUsers instead of the per-email list, so any Google account can
-# authenticate and ask for access. The per-email app_allowed_members list is
-# kept and still used when the flag is false, so the change is reversible.
+# app_open_sign_in = true would grant roles/iap.httpsResourceAccessor to
+# allAuthenticatedUsers instead of the per-email list, so any Google account
+# could authenticate and ask for access. The per-email app_allowed_members list
+# is kept and still used when the flag is false, so the change is reversible.
+#
+# It is deliberately FALSE here. Opening sign-in is a separate one-line
+# follow-up PR after the bootstrap users exist (deployment order in
+# docs/operations/deploy-runbook.md): the bootstrap env arrives with a Terraform
+# apply that can take days to approve, so this PR must not deploy code that
+# refuses every user before that apply lands.
 #
 # No new personal email is committed: when app_admin_bootstrap is empty the API
 # bootstraps the already-public app_allowed_members (first entry admin, the rest
@@ -73,7 +79,7 @@ agent_graph_source = "legacy"
 # account as a reviewer. Adding/removing a tester is an admin action on the
 # Users page, not a Terraform change.
 app_iap_enabled     = true
-app_open_sign_in    = true
+app_open_sign_in    = false
 app_allowed_members = ["user:djjay@vt.edu", "user:yovi26@vt.edu"]
 
 # Durable KGIS ledger (nightly-pipeline design P0-2). The ingest Job mounts this

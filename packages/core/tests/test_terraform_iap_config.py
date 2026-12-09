@@ -139,10 +139,17 @@ def test_open_sign_in_switches_the_grant_to_all_authenticated_users() -> None:
     assert "var.app_iap_enabled && var.app_open_sign_in" in open_grant
 
 
-def test_staging_opens_sign_in_and_keeps_the_allowlist_reversible() -> None:
+def test_staging_keeps_sign_in_closed_until_the_follow_up() -> None:
+    """Deployment order (T79 review): sign-in stays closed in this PR.
+
+    The bootstrap env only arrives with a Terraform apply that can take days to
+    approve. Deploying code that opens sign-in first would refuse every user.
+    Opening sign-in is a separate one-line follow-up after the users exist, so
+    this PR's plan destroys no per-email IAP binding.
+    """
     staging = (_INFRA / "envs" / "staging.tfvars").read_text(encoding="utf-8")
-    assert re.search(r"^app_open_sign_in\s*=\s*true", staging, re.MULTILINE)
-    # The per-email list is kept so setting the flag false is a real revert.
+    assert re.search(r"^app_open_sign_in\s*=\s*false", staging, re.MULTILINE)
+    # The per-email list is kept so the follow-up flips one boolean.
     assert re.search(r"^app_allowed_members\s*=", staging, re.MULTILINE)
 
 

@@ -995,6 +995,12 @@ def default_user_store(
     return Neo4jUserStore(repository)
 
 
+#: A runtime-only legacy allowlist. It is not set by Terraform today; it exists
+#: so a deployment that already carries an authorisation source can seed from it
+#: instead of locking everyone out (see :func:`ensure_authorisation_bootstrapped`).
+LEGACY_ALLOWED_MEMBERS_ENV = "APP_ALLOWED_MEMBERS"
+
+
 def bootstrap_from_env(store: UserStore) -> list[str]:
     """Seed bootstrap users from the environment; returns changed emails.
 
@@ -1026,6 +1032,41 @@ def bootstrap_from_env(store: UserStore) -> list[str]:
     return changed
 
 
+def _legacy_allowed_members() -> list[str]:
+    """Emails from the runtime legacy allowlist, normalised and de-duplicated."""
+    seen: dict[str, None] = {}
+    for item in os.getenv(LEGACY_ALLOWED_MEMBERS_ENV, "").split(","):
+        email = normalise_email(item)
+        if email:
+            seen.setdefault(email, None)
+    return list(seen)
+
+
+def ensure_authorisation_bootstrapped(store: UserStore) -> bool:
+    """Make the authorisation store usable at startup; return whether it is.
+
+    Order of sources when the store is empty: the explicit
+    ``APP_ADMIN_BOOTSTRAP`` / ``APP_BOOTSTRAP_REVIEWERS`` env, then the legacy
+    ``APP_ALLOWED_MEMBERS`` runtime source (first entry admin, the rest
+    reviewers). Returns ``True`` when the store already has users or a source
+    seeded some; ``False`` only when the store is empty and no source is
+    configured, which the caller reports as ``authorisation_not_bootstrapped``
+    (a deploy problem) rather than a silent lockout.
+    """
+    if store.list_users():
+        return True
+    bootstrap_from_env(store)
+    if store.list_users():
+        return True
+    for index, email in enumerate(_legacy_allowed_members()):
+        store.ensure_bootstrap_user(
+            email,
+            "admin" if index == 0 else "reviewer",
+            actor="bootstrap_legacy",
+        )
+    return bool(store.list_users())
+
+
 __all__ = [
     "AccessRequest",
     "AppUser",
@@ -1047,6 +1088,8 @@ __all__ = [
     "UserStoreUnavailable",
     "bootstrap_from_env",
     "default_user_store",
+    "ensure_authorisation_bootstrapped",
+    "LEGACY_ALLOWED_MEMBERS_ENV",
     "normalise_email",
     "role_at_least",
 ]

@@ -19,11 +19,16 @@ _MACHINE_ROLE_CEILING = "reviewer"
 
 
 def _machine_role(value: str) -> str:
-    """Clamp the machine role to viewer/reviewer (never admin)."""
+    """Clamp the machine role to viewer/reviewer (never admin).
+
+    ``viewer`` is the default: a machine caller's mutating access is governed by
+    the explicit ``MACHINE_ALLOWED_ROUTES`` set, not by a broad role. An
+    unset/invalid value fails closed to ``viewer``.
+    """
     role = (value or "").strip().lower()
     if role in {"viewer", _MACHINE_ROLE_CEILING}:
         return role
-    return _MACHINE_ROLE_CEILING
+    return "viewer"
 
 
 def _auth_mode() -> str:
@@ -64,10 +69,11 @@ class APIConfig:
     # user's assertion to the private API.
     iap_audience: str = field(default_factory=lambda: os.getenv("IAP_AUDIENCE", "").strip())
     # ADR-0016: a private-API machine caller (a Cloud Run IAM-authenticated
-    # service with no IAP assertion) may read and run workflows, but never
-    # manage users. Admin is deliberately not a permitted value.
+    # service with no IAP assertion) is a viewer by default; its only mutating
+    # access is the explicit MACHINE_ALLOWED_ROUTES set. It is never a human and
+    # can never perform a human-decision route. Admin is not a permitted value.
     machine_role: str = field(
-        default_factory=lambda: _machine_role(os.getenv("AUTH_MACHINE_ROLE", "reviewer"))
+        default_factory=lambda: _machine_role(os.getenv("AUTH_MACHINE_ROLE", "viewer"))
     )
     # Read-only canonical projection router. Off by default: every
     # /api/canonical/* route returns 404 unless this is enabled (ADR-0005).
