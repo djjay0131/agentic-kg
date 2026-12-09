@@ -208,6 +208,38 @@ locals {
   # 503 on gated routes until the rotation Job installs a real version.
   api_key_placeholder = "unset-seed-not-an-api-key"
 
+  # In-app user bootstrap (ADR-0016). Bootstrap is data, not IAM: Terraform
+  # passes emails to the API, which ensures each exists. When no explicit admin
+  # list is set the already-public `app_allowed_members` list is reused (first
+  # entry admin, the rest reviewers), so no new personal email is committed.
+  app_allowed_human_emails = [
+    for member in var.app_allowed_members : trimprefix(member, "user:")
+    if startswith(member, "user:")
+  ]
+  app_admin_bootstrap_emails = (
+    length(var.app_admin_bootstrap) > 0
+    ? var.app_admin_bootstrap
+    : (
+      length(local.app_allowed_human_emails) > 0
+      ? [local.app_allowed_human_emails[0]]
+      : []
+    )
+  )
+  app_derived_reviewer_emails = (
+    length(var.app_admin_bootstrap) > 0 || length(local.app_allowed_human_emails) == 0
+    ? []
+    : slice(
+      local.app_allowed_human_emails,
+      1,
+      length(local.app_allowed_human_emails)
+    )
+  )
+  app_bootstrap_reviewer_emails = distinct(concat(
+    local.app_derived_reviewer_emails,
+    var.app_bootstrap_reviewers,
+    var.app_iap_enabled ? [one(google_service_account.e2e[*].email)] : [],
+  ))
+
   # Experiment tier 1/2 enablement (ADR-0014 amendment). One flag per tier,
   # false by default. Flipping tier1 creates the broker service, its identity,
   # its scoped secret/network grants and the private DNS zone; tier2 also
@@ -576,6 +608,28 @@ resource "google_cloud_run_v2_service" "api" {
           name  = "IAP_AUDIENCE"
           value = "/projects/${data.google_project.current.number}/locations/${var.region}/services/${local.ui_service_name}"
         }
+      }
+
+      # In-app user bootstrap (ADR-0016). The API ensures each email exists on
+      # startup, idempotently and audited. This is data, not an IAM change; the
+      # post-deploy test service account is seeded as a reviewer so the browser
+      # suite keeps passing.
+      env {
+        name  = "APP_ADMIN_BOOTSTRAP"
+        value = join(",", local.app_admin_bootstrap_emails)
+      }
+
+      env {
+        name  = "APP_BOOTSTRAP_REVIEWERS"
+        value = join(",", compact(local.app_bootstrap_reviewer_emails))
+      }
+
+      # A private-API machine caller is a viewer by default; its only mutating
+      # access is the explicit MACHINE_ALLOWED_ROUTES set in the app
+      # (authorisation.py) and it can never perform a human-decision route.
+      env {
+        name  = "AUTH_MACHINE_ROLE"
+        value = "viewer"
       }
 
       # GCP config for Cloud Run Jobs trigger
@@ -1887,15 +1941,41 @@ resource "google_project_service_identity" "iap" {
   depends_on = [google_project_service.apis]
 }
 
+# ADR-0016: with app_open_sign_in = false the per-email allowlist is used
+# exactly as before. With it true the application decides authorisation, so IAP
+# admits any authenticated Google account. Google's IAP documentation says
+# allAuthenticatedUsers means "anyone who is authenticated with a Google account
+# or a service account":
+# https://cloud.google.com/iap/docs/managing-access#public_access
 resource "google_iap_web_cloud_run_service_iam_member" "iap_web_user" {
   provider = google-beta
-  for_each = var.app_iap_enabled ? toset(var.app_allowed_members) : toset([])
+  for_each = (
+    var.app_iap_enabled && !var.app_open_sign_in
+    ? toset(var.app_allowed_members)
+    : toset([])
+  )
 
   project                = var.project_id
   location               = var.region
   cloud_run_service_name = google_cloud_run_v2_service.ui.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = each.value
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_service_identity.iap,
+  ]
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "iap_web_all_authenticated" {
+  provider = google-beta
+  count    = var.app_iap_enabled && var.app_open_sign_in ? 1 : 0
+
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.ui.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "allAuthenticatedUsers"
 
   depends_on = [
     google_project_service.apis,

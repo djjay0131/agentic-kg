@@ -102,6 +102,11 @@ export async function proxyToApi(request: NextRequest): Promise<NextResponse> {
     }
   }
 
+  // ADR-0016: tell the API this is the browser-facing proxy. If the IAP
+  // assertion is missing, the API fails closed instead of mistaking the UI
+  // service account's ID token for a machine caller.
+  headers.set('x-agentic-kg-caller', 'ui');
+
   const assertion = readIapAssertion(request);
   if (assertion) {
     headers.set(IAP_HEADER, assertion);

@@ -7,8 +7,47 @@
 // `NEXT_PUBLIC_API_URL` straight at the API.
 const API_URL = process.env.NEXT_PUBLIC_API_URL || '';
 
+export type Role = 'viewer' | 'reviewer' | 'admin';
+export type UserStatus = 'active' | 'disabled';
+export type AccessRequestStatus = 'pending' | 'approved' | 'denied';
+
 export interface AuthMe {
   email: string;
+  role: Role | null;
+  status: UserStatus | null;
+  authorised: boolean;
+  machine: boolean;
+}
+
+export interface AppUser {
+  email: string;
+  role: Role;
+  status: UserStatus;
+  created_at: string;
+  created_by: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface AppUserListResponse {
+  users: AppUser[];
+  total: number;
+}
+
+export interface AccessRequest {
+  id: string;
+  email: string;
+  requested_at: string;
+  note: string;
+  status: AccessRequestStatus;
+  decided_by: string | null;
+  decided_at: string | null;
+  role_granted: Role | null;
+}
+
+export interface AccessRequestListResponse {
+  requests: AccessRequest[];
+  total: number;
 }
 
 export interface ProblemSummary {
@@ -532,8 +571,55 @@ export const api = {
   health: () => fetchAPI<Health>('/health'),
   stats: () => fetchAPI<Stats>('/api/stats'),
 
-  // Verified human identity (IAP email in staging; dev user locally).
-  me: () => fetchAPI<AuthMe>('/api/auth/me'),
+  // Verified human identity and role (IAP email in staging; dev admin locally).
+  me: () => fetchAPI<AuthMe>('/api/me'),
+
+  // Access requests (self-service).
+  requestAccess: (note: string) =>
+    fetchAPI<AccessRequest>('/api/access-requests', {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+
+  myAccessRequest: () =>
+    fetchAPI<AccessRequest | null>('/api/access-requests/mine'),
+
+  // Admin: users and access requests.
+  listUsers: () => fetchAPI<AppUserListResponse>('/api/admin/users'),
+
+  addUser: (email: string, role: Role) =>
+    fetchAPI<AppUser>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify({ email, role }),
+    }),
+
+  updateUser: (
+    email: string,
+    data: { role?: Role; status?: UserStatus },
+  ) =>
+    fetchAPI<AppUser>(`/api/admin/users/${encodeURIComponent(email)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  listAccessRequests: (status?: AccessRequestStatus) => {
+    const suffix = status ? `?status=${status}` : '';
+    return fetchAPI<AccessRequestListResponse>(
+      `/api/admin/access-requests${suffix}`,
+    );
+  },
+
+  approveAccessRequest: (id: string, role: Role) =>
+    fetchAPI<AccessRequest>(
+      `/api/admin/access-requests/${encodeURIComponent(id)}/approve`,
+      { method: 'POST', body: JSON.stringify({ role }) },
+    ),
+
+  denyAccessRequest: (id: string) =>
+    fetchAPI<AccessRequest>(
+      `/api/admin/access-requests/${encodeURIComponent(id)}/deny`,
+      { method: 'POST' },
+    ),
 
   // Problems
   listProblems: (params?: { status?: string; domain?: string; origin?: string; limit?: number; offset?: number }) => {

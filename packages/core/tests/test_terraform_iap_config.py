@@ -118,3 +118,54 @@ def test_deploy_identity_can_mint_tokens_as_the_e2e_account() -> None:
     assert "service_account_id = one(google_service_account.e2e[*].name)" in block
     assert 'role               = "roles/iam.serviceAccountTokenCreator"' in block
     assert 'member             = "serviceAccount:${var.deploy_service_account_email}"' in block
+
+
+def test_open_sign_in_switches_the_grant_to_all_authenticated_users() -> None:
+    """ADR-0016: one boolean switches the allowlist mode; both paths exist."""
+    text = _MAIN_TF.read_text(encoding="utf-8")
+
+    allowlist = _resource_block(
+        text, "google_iap_web_cloud_run_service_iam_member", "iap_web_user"
+    )
+    assert "!var.app_open_sign_in" in allowlist
+
+    open_grant = _resource_block(
+        text,
+        "google_iap_web_cloud_run_service_iam_member",
+        "iap_web_all_authenticated",
+    )
+    assert 'member                 = "allAuthenticatedUsers"' in open_grant
+    assert 'role                   = "roles/iap.httpsResourceAccessor"' in open_grant
+    assert "var.app_iap_enabled && var.app_open_sign_in" in open_grant
+
+
+def test_staging_keeps_sign_in_closed_until_the_follow_up() -> None:
+    """Deployment order (T79 review): sign-in stays closed in this PR.
+
+    The bootstrap env only arrives with a Terraform apply that can take days to
+    approve. Deploying code that opens sign-in first would refuse every user.
+    Opening sign-in is a separate one-line follow-up after the users exist, so
+    this PR's plan destroys no per-email IAP binding.
+    """
+    staging = (_INFRA / "envs" / "staging.tfvars").read_text(encoding="utf-8")
+    assert re.search(r"^app_open_sign_in\s*=\s*false", staging, re.MULTILINE)
+    # The per-email list is kept so the follow-up flips one boolean.
+    assert re.search(r"^app_allowed_members\s*=", staging, re.MULTILINE)
+
+
+def test_api_receives_the_bootstrap_sets() -> None:
+    text = _MAIN_TF.read_text(encoding="utf-8")
+    assert 'name  = "APP_ADMIN_BOOTSTRAP"' in text
+    assert 'name  = "APP_BOOTSTRAP_REVIEWERS"' in text
+    assert "local.app_bootstrap_reviewer_emails" in text
+
+
+def test_bootstrap_variables_exist_with_empty_defaults() -> None:
+    variables = (_INFRA / "variables.tf").read_text(encoding="utf-8")
+    for name in ("app_open_sign_in", "app_admin_bootstrap", "app_bootstrap_reviewers"):
+        assert re.search(rf'variable\s+"{name}"', variables), name
+    assert re.search(
+        r'variable\s+"app_admin_bootstrap".*?default\s*=\s*\[\]',
+        variables,
+        re.DOTALL,
+    )

@@ -20,7 +20,7 @@ from agentic_kg.knowledge_graph.repository import Neo4jRepository, get_repositor
 logger = logging.getLogger(__name__)
 
 # Current schema version - increment when making schema changes
-SCHEMA_VERSION = 8  # Added PipelineRun.run_id constraint + started_at index (nightly runs)
+SCHEMA_VERSION = 9  # Added in-app user/access-request/audit constraints (ADR-0016)
 
 # Schema definitions - fmt: off to allow long Cypher strings
 CONSTRAINTS = [
@@ -89,6 +89,22 @@ CONSTRAINTS = [
         "pipeline_run_id_unique",
         "CREATE CONSTRAINT pipeline_run_id_unique IF NOT EXISTS "
         "FOR (r:PipelineRun) REQUIRE r.run_id IS UNIQUE",
+    ),
+    # In-app users (ADR-0016). Application namespace, never canonical content.
+    (
+        "app_user_email_unique",
+        "CREATE CONSTRAINT app_user_email_unique IF NOT EXISTS "
+        "FOR (u:App__User) REQUIRE u.email IS UNIQUE",
+    ),
+    (
+        "app_access_request_id_unique",
+        "CREATE CONSTRAINT app_access_request_id_unique IF NOT EXISTS "
+        "FOR (r:App__AccessRequest) REQUIRE r.id IS UNIQUE",
+    ),
+    (
+        "app_user_audit_id_unique",
+        "CREATE CONSTRAINT app_user_audit_id_unique IF NOT EXISTS "
+        "FOR (a:App__UserAudit) REQUIRE a.id IS UNIQUE",
     ),
 ]
 
@@ -196,6 +212,17 @@ INDEXES = [
         "pipeline_run_started_at_idx",
         "CREATE INDEX pipeline_run_started_at_idx IF NOT EXISTS "
         "FOR (r:PipelineRun) ON (r.started_at)",
+    ),
+    # In-app user management (ADR-0016).
+    (
+        "app_access_request_email_idx",
+        "CREATE INDEX app_access_request_email_idx IF NOT EXISTS "
+        "FOR (r:App__AccessRequest) ON (r.email)",
+    ),
+    (
+        "app_access_request_status_idx",
+        "CREATE INDEX app_access_request_status_idx IF NOT EXISTS "
+        "FOR (r:App__AccessRequest) ON (r.status)",
     ),
 ]
 
