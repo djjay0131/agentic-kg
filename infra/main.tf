@@ -1232,6 +1232,16 @@ resource "google_cloud_run_v2_job" "ingest" {
       # Direct VPC egress: same private path to Neo4j as the API. ADR-0006. When
       # Tier 1 is on the Job uses the PGA egress subnet instead so the worker's
       # broker calls (usage read + the deploy sandbox-check) stay inside the VPC.
+      #
+      # `PRIVATE_RANGES_ONLY` (the default) is intentional and sufficient: Cloud
+      # Run routes requests to the Private Google Access VIP ranges
+      # (199.36.153.4/30 and 199.36.153.8/30) through the VPC when the egress
+      # subnet has Private Google Access on, so the broker-host DNS zone plus
+      # this PGA subnet are what put the broker call on the VPC path. Do NOT
+      # switch this to ALL_TRAFFIC: that would pull the Job's public internet
+      # calls (OpenAI, Semantic Scholar, arXiv, PDF hosts, ...) into the VPC and
+      # require a Cloud NAT. See the networking best-practices doc, "Example 2:
+      # Internal traffic to a Google API".
       vpc_access {
         network_interfaces {
           network    = var.network
