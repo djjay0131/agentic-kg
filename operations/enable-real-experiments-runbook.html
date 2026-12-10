@@ -29,7 +29,7 @@ are already in Secret Manager.</p>
   <tbody>
     <tr>
       <td><code class="language-plaintext highlighter-rouge">experiment_tier1_enabled = true</code></td>
-      <td>the internal broker Cloud Run service, its identity, scoped secret/network grants, the experiment-SA <code class="language-plaintext highlighter-rouge">run.invoker</code> grant, the signing-secret container and rotation Job, and the private <code class="language-plaintext highlighter-rouge">*.&lt;region&gt;.run.app</code> DNS zone in the experiment VPC</td>
+      <td>the internal broker Cloud Run service, its identity, scoped secret/network grants, the experiment-SA and worker <code class="language-plaintext highlighter-rouge">run.invoker</code> grants, the signing-secret container and rotation Job, the private <code class="language-plaintext highlighter-rouge">*.&lt;region&gt;.run.app</code> DNS zone in the experiment VPC, and a small worker egress subnet + private <code class="language-plaintext highlighter-rouge">broker-hostname</code> → Private Google Access zone in the application VPC (where the ingest Job runs the deploy probe and reads usage)</td>
     </tr>
     <tr>
       <td><code class="language-plaintext highlighter-rouge">experiment_tier2_enabled = true</code></td>
@@ -56,9 +56,19 @@ its prefix-scoped read grant; with only the flag set and no bucket (and no
 <code class="language-plaintext highlighter-rouge">EXPERIMENT_DATASETS_DIR</code> on the worker) the Tier 2 probe reports <code class="language-plaintext highlighter-rouge">skipped</code>.</p>
 
     <p>Run the reviewed Terraform apply. The plan must show <strong>add/change only,
-0 destroy</strong>; the broker, its identity, its grants, the DNS zone and the
-datasets bucket are new resources. Staging stays on Tier 0 until the checks
-below pass.</p>
+0 destroy</strong>; the broker, its identity, its grants, the worker egress subnet,
+the DNS zones and the datasets bucket are new resources (the existing
+open-sign-in IAM flip from #184 may still be in the plan). Staging stays on
+Tier 0 until the checks below pass.</p>
+
+    <p>The broker is internal-only, and both callers must reach it over Private
+Google Access: the sandbox from the experiment VPC, and the worker/ingest
+Job (which mints the token, reads usage and runs <code class="language-plaintext highlighter-rouge">sandbox-check</code>) from the
+application VPC. The shared <code class="language-plaintext highlighter-rouge">default</code> subnet has Private Google Access off,
+so the apply creates a small dedicated egress subnet
+(<code class="language-plaintext highlighter-rouge">worker_egress_subnet_cidr</code>, default <code class="language-plaintext highlighter-rouge">10.61.0.0/24</code>, PGA on) and runs the
+ingest Job there when Tier 1 is on. Its CIDR is added to the Neo4j ingress
+allow so the Job keeps its database path; with Tier 1 off nothing changes.</p>
   </li>
   <li>
     <p><strong>Run the rotation workflow</strong> so a real signing key exists. The broker
@@ -205,6 +215,10 @@ when the model allow-list changes.</p>
     <tr>
       <td>Tier 1 probe fails <code class="language-plaintext highlighter-rouge">connectivity</code> from the Job</td>
       <td>the private <code class="language-plaintext highlighter-rouge">*.&lt;region&gt;.run.app</code> zone exists in the experiment VPC and the Private Google Access allow is present</td>
+    </tr>
+    <tr>
+      <td>Tier 1 probe returns <code class="language-plaintext highlighter-rouge">404</code> with an <strong>HTML</strong> body (<code class="language-plaintext highlighter-rouge">Error: Page not found</code>)</td>
+      <td>the request reached the Google Frontend, not a container: the internal-only broker was called from a network without the Private Google Access path. The probe (and the worker) run in the ingest Job on the application VPC, so that Job must use the PGA worker egress subnet (<code class="language-plaintext highlighter-rouge">local.worker_egress_subnetwork</code>) and the broker-host DNS zone must exist on the application network. FastAPI’s own 404 is JSON, not HTML</td>
     </tr>
     <tr>
       <td>Tier 1 probe returns 401/403</td>
