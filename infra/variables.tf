@@ -432,6 +432,12 @@ variable "experiment_subnet_cidr" {
   default     = "10.60.0.0/24"
 }
 
+variable "worker_egress_subnet_cidr" {
+  description = "CIDR for the ingest/worker Job's own Cloud Run egress subnet in the application VPC. It has Private Google Access on so the worker can reach the internal-only experiment broker; only created when Tier 1 is enabled. Must not overlap the auto-mode default subnet (10.128.0.0/9)."
+  type        = string
+  default     = "10.61.0.0/24"
+}
+
 variable "experiment_job_memory" {
   description = "Memory cap for the experiment Cloud Run Job"
   type        = string

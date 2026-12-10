@@ -19,19 +19,21 @@ route/prefix (`/internal/experiments/broker/chat`), the broker entrypoint
 - **Root cause is the network path, not the route.** The broker is
   `INGRESS_TRAFFIC_INTERNAL_ONLY`. ADR-0014 built the Private Google Access path
   only for the *experiment* VPC. The ingest/worker Job (which mints the token,
-  reads usage and runs the deploy probe) runs on the *application* VPC, which had
-  no private DNS for `*.run.app`, so its call left over managed egress and Cloud
-  Run refused it at the frontend (404 before a container).
-- **Fix.** Terraform adds a private DNS zone on the application network scoped to
-  the single broker hostname, resolving it to the Private Google Access VIP
-  (`199.36.153.8-.11`); the broker stays internal-only and IAM-only. A plan
-  precondition fails with the exact `gcloud` command if the application subnet
-  lacks Private Google Access. Apply required (0 destroy).
+  reads usage and runs the deploy probe) runs on the *application* VPC, whose
+  shared `default` subnet has Private Google Access **off** and no private DNS
+  for `*.run.app`, so its call left over managed egress and Cloud Run refused it
+  at the frontend (404 before a container). The staging plan proved PGA was off.
+- **Fix.** Terraform gives the ingest Job its own small, Tier-1-gated egress
+  subnet in the application VPC with Private Google Access on (CIDR added to the
+  Neo4j ingress allow so its database path is unchanged), plus a private DNS zone
+  on the application network scoped to the single broker hostname resolving it to
+  the Private Google Access VIP (`199.36.153.8-.11`). The broker stays
+  internal-only and IAM-only; no shared subnet is imported. Apply required.
 - **Tests.** Build the broker app from the Terraform `args` module path and
   prove the probe's chat path is a non-404 route with a stubbed upstream; prove
   every probe URL is a route on that production app; pin the application-VPC
-  DNS path; and report a Google-Frontend 404 as "did not reach a container"
-  instead of implying a route bug.
+  DNS + PGA egress-subnet wiring; and report a Google-Frontend 404 as "did not
+  reach a container" instead of implying a route bug.
 
 ## In-app user management: roles replace the IAP allowlist (2026-12-09, T79)
 

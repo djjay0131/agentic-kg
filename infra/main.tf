@@ -168,10 +168,15 @@ data "google_compute_subnetwork" "neo4j" {
 
 locals {
   # Default to the subnetwork CIDR so Neo4j is reachable only from inside the
-  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006.
+  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006. When
+  # Tier 1 is on the worker Job egresses from its own PGA subnet, so that CIDR
+  # is allowed too (still a private range, never 0.0.0.0/0).
   neo4j_source_ranges = length(var.neo4j_allowed_source_ranges) > 0 ? (
     var.neo4j_allowed_source_ranges
-  ) : [data.google_compute_subnetwork.neo4j.ip_cidr_range]
+    ) : compact([
+      data.google_compute_subnetwork.neo4j.ip_cidr_range,
+      try(google_compute_subnetwork.worker_egress[0].ip_cidr_range, ""),
+  ])
 
   # Secret IDs are env-scoped once, here, and reused by the containers and the
   # VM bootstrap so prod's `_PROD` suffix cannot drift between them.
@@ -1224,11 +1229,13 @@ resource "google_cloud_run_v2_job" "ingest" {
         }
       }
 
-      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006.
+      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006. When
+      # Tier 1 is on the Job uses the PGA egress subnet instead so the worker's
+      # broker calls (usage read + the deploy sandbox-check) stay inside the VPC.
       vpc_access {
         network_interfaces {
           network    = var.network
-          subnetwork = data.google_compute_subnetwork.neo4j.id
+          subnetwork = local.worker_egress_subnetwork
         }
         egress = var.neo4j_vpc_egress
       }
@@ -1937,23 +1944,19 @@ resource "google_dns_record_set" "experiment_run_app" {
 # `INGRESS_TRAFFIC_INTERNAL_ONLY`, a request that leaves the application VPC
 # over Cloud Run's managed egress is refused by the Google Frontend with an
 # HTML "404 Page not found" before it reaches a container (the 2026-12-09
-# staging deploy failed exactly this way). Give that identity the same Private
-# Google Access path the experiment VPC already has: a private zone for the
-# broker's own hostname that resolves it to the Private Google Access VIP, so
-# its traffic routes through the VPC and Cloud Run treats it as internal.
+# staging deploy failed exactly this way).
 #
-# The zone is scoped to the single broker hostname (A records, no wildcard) so
-# the rest of the application VPC's *.run.app resolution is unchanged, and it
-# is only created for the deterministic run.app URL. An explicit
-# `experiment_broker_url` (for example a PSC endpoint) is reachable as
-# configured and needs no zone here.
-#
-# This needs Private Google Access enabled on the application subnet; the
-# precondition below fails the plan with that instruction instead of leaving a
-# confusing 404 at deploy time. That is a one-time subnet setting, not an IAM
-# or route change.
+# Two things are needed on the application side, and the existing state has
+# neither: a private DNS entry for the broker hostname, and Private Google
+# Access on the subnet the caller egresses from (the shared `default` subnet has
+# it off). Rather than import and mutate a shared subnet, give the worker its
+# own small egress subnet in the same VPC with Private Google Access on, and run
+# the ingest Job there. The zone is scoped to the single broker hostname so the
+# rest of the application VPC's *.run.app resolution is unchanged, and everything
+# here is gated on Tier 1 and the deterministic run.app URL (an explicit
+# `experiment_broker_url`, for example a PSC endpoint, needs no zone).
 data "google_compute_network" "app" {
-  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+  count = local.experiment_tier1_enabled ? 1 : 0
 
   name = var.network
 }
@@ -1963,6 +1966,29 @@ locals {
     trimprefix(local.experiment_broker_url, "https://"),
     "/",
   )
+
+  # Where the ingest/worker Job sends its VPC traffic: the PGA egress subnet when
+  # Tier 1 is on (so it can reach the internal-only broker), otherwise the
+  # shared Neo4j subnet exactly as before.
+  worker_egress_subnetwork = coalesce(
+    one(google_compute_subnetwork.worker_egress[*].id),
+    data.google_compute_subnetwork.neo4j.id,
+  )
+}
+
+# A dedicated Cloud Run egress subnet with Private Google Access, so the worker
+# Job can reach the internal-only broker over the Private Google Access VIP.
+# The shared `default` subnet has PGA off; this keeps the change scoped and
+# reversible. Its CIDR is added to the Neo4j ingress allow below so the Job
+# keeps its existing database path.
+resource "google_compute_subnetwork" "worker_egress" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name                     = "agentic-kg-worker-egress-${var.env}"
+  region                   = var.region
+  network                  = data.google_compute_network.app[0].id
+  ip_cidr_range            = var.worker_egress_subnet_cidr
+  private_ip_google_access = true
 }
 
 resource "google_dns_managed_zone" "experiment_broker_app" {
@@ -1976,13 +2002,6 @@ resource "google_dns_managed_zone" "experiment_broker_app" {
   private_visibility_config {
     networks {
       network_url = data.google_compute_network.app[0].id
-    }
-  }
-
-  lifecycle {
-    precondition {
-      condition     = data.google_compute_subnetwork.neo4j.private_ip_google_access
-      error_message = "Private Google Access must be enabled on the application subnet that the ingest/worker Job uses (${data.google_compute_subnetwork.neo4j.name}) so its broker calls route through the VPC and reach the internal-only broker. Enable it (gcloud compute networks subnets update ${data.google_compute_subnetwork.neo4j.name} --region=${var.region} --enable-private-ip-google-access) and re-plan."
     }
   }
 

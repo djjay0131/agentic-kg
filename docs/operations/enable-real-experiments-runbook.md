@@ -24,7 +24,7 @@ not forced. The design and the network path are in
 
 | Flag (in `infra/envs/staging.tfvars`) | Creates |
 |---|---|
-| `experiment_tier1_enabled = true` | the internal broker Cloud Run service, its identity, scoped secret/network grants, the experiment-SA and worker `run.invoker` grants, the signing-secret container and rotation Job, the private `*.<region>.run.app` DNS zone in the experiment VPC, and a private `broker-hostname` → Private Google Access zone in the application VPC (the worker/ingest Job runs the deploy probe there) |
+| `experiment_tier1_enabled = true` | the internal broker Cloud Run service, its identity, scoped secret/network grants, the experiment-SA and worker `run.invoker` grants, the signing-secret container and rotation Job, the private `*.<region>.run.app` DNS zone in the experiment VPC, and a small worker egress subnet + private `broker-hostname` → Private Google Access zone in the application VPC (where the ingest Job runs the deploy probe and reads usage) |
 | `experiment_tier2_enabled = true` | the curated-datasets bucket wiring and the read-only dataset grant (requires Tier 1) |
 
 ## Order (do not reorder)
@@ -44,18 +44,19 @@ not forced. The design and the network path are in
    `EXPERIMENT_DATASETS_DIR` on the worker) the Tier 2 probe reports `skipped`.
 
    Run the reviewed Terraform apply. The plan must show **add/change only,
-   0 destroy**; the broker, its identity, its grants, the DNS zones and the
-   datasets bucket are new resources. Staging stays on Tier 0 until the checks
-   below pass.
+   0 destroy**; the broker, its identity, its grants, the worker egress subnet,
+   the DNS zones and the datasets bucket are new resources (the existing
+   open-sign-in IAM flip from #184 may still be in the plan). Staging stays on
+   Tier 0 until the checks below pass.
 
    The broker is internal-only, and both callers must reach it over Private
    Google Access: the sandbox from the experiment VPC, and the worker/ingest
    Job (which mints the token, reads usage and runs `sandbox-check`) from the
-   application VPC. The apply creates the application-VPC DNS zone for the
-   broker hostname, but it needs Private Google Access on the application
-   subnet. The plan has a precondition that fails with the exact `gcloud`
-   command if that subnet does not have it; enable it once and re-plan. This is
-   a one-time subnet setting, not an IAM or route change.
+   application VPC. The shared `default` subnet has Private Google Access off,
+   so the apply creates a small dedicated egress subnet
+   (`worker_egress_subnet_cidr`, default `10.61.0.0/24`, PGA on) and runs the
+   ingest Job there when Tier 1 is on. Its CIDR is added to the Neo4j ingress
+   allow so the Job keeps its database path; with Tier 1 off nothing changes.
 
 2. **Run the rotation workflow** so a real signing key exists. The broker
    refuses the public placeholder seed, so Tier 1 is unavailable until this
@@ -155,7 +156,7 @@ when the model allow-list changes.
 |---|---|
 | `sandbox-check` says Tier 1 `skipped` | `experiment_tier1_enabled` applied, and the rotation workflow ran (the placeholder seed is refused) |
 | Tier 1 probe fails `connectivity` from the Job | the private `*.<region>.run.app` zone exists in the experiment VPC and the Private Google Access allow is present |
-| Tier 1 probe returns `404` with an **HTML** body (`Error: Page not found`) | the request reached the Google Frontend, not a container: the internal-only broker was called from a network without the Private Google Access path. The probe (and the worker) run in the ingest Job on the application VPC, so the application subnet needs Private Google Access and the broker-host DNS zone there. FastAPI's own 404 is JSON, not HTML |
+| Tier 1 probe returns `404` with an **HTML** body (`Error: Page not found`) | the request reached the Google Frontend, not a container: the internal-only broker was called from a network without the Private Google Access path. The probe (and the worker) run in the ingest Job on the application VPC, so that Job must use the PGA worker egress subnet (`local.worker_egress_subnetwork`) and the broker-host DNS zone must exist on the application network. FastAPI's own 404 is JSON, not HTML |
 | Tier 1 probe returns 401/403 | the ID-token audience is the broker URL and the experiment SA holds `run.invoker` on the broker |
 | Tier 1 probe returns 503 | the broker has no ledger (Neo4j unreachable) or no signing secret |
 | Every call is `cap_usd` at $0.00 | the model has no price entry; add it to the price table |

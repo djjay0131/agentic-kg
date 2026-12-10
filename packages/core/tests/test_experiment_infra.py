@@ -228,11 +228,12 @@ class TestBrokerNetworkAndIdentityPath:
         """The ingest/worker Job runs the deploy probe from the application VPC.
 
         The broker is internal-only and the application VPC had no private DNS
-        for ``*.run.app``, so the probe's request left over managed egress and
-        the Google Frontend answered with an HTML 404. The worker identity is a
-        documented broker caller (it mints the token, reads usage and runs
-        ``sandbox-check``), so it needs the same Private Google Access path the
-        experiment VPC has, on the application network.
+        for ``*.run.app`` and no Private Google Access, so the probe's request
+        left over managed egress and the Google Frontend answered with an HTML
+        404. The worker identity is a documented broker caller (it mints the
+        token, reads usage and runs ``sandbox-check``), so it needs the same
+        Private Google Access path the experiment VPC has, on the application
+        network -- without importing and mutating the shared ``default`` subnet.
         """
         zone = main_tf.split(
             'resource "google_dns_managed_zone" "experiment_broker_app"', 1
@@ -242,11 +243,6 @@ class TestBrokerNetworkAndIdentityPath:
         # Scoped to the broker's own hostname (no wildcard).
         assert 'dns_name    = "${local.experiment_broker_host}."' in zone
         assert "*.${var.region}.run.app." not in zone
-        # The subnet must have PGA, enforced at plan time rather than at deploy.
-        assert (
-            "data.google_compute_subnetwork.neo4j.private_ip_google_access"
-            in zone
-        )
 
         record = main_tf.split(
             'resource "google_dns_record_set" "experiment_broker_app"', 1
@@ -264,6 +260,45 @@ class TestBrokerNetworkAndIdentityPath:
             'data "google_compute_network" "app"', 1
         )[1].split("\n}\n", 1)[0]
         assert "name = var.network" in app_network
+
+    def test_worker_egress_subnet_has_private_google_access(self, main_tf):
+        subnet = main_tf.split(
+            'resource "google_compute_subnetwork" "worker_egress"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "private_ip_google_access = true" in subnet
+        assert "data.google_compute_network.app[0].id" in subnet
+        assert "var.worker_egress_subnet_cidr" in subnet
+
+        # The ingest Job must egress from it when Tier 1 is on.
+        ingest = main_tf.split(
+            'resource "google_cloud_run_v2_job" "ingest"', 1
+        )[1].split('\nresource "', 1)[0]
+        assert "subnetwork = local.worker_egress_subnetwork" in ingest
+
+        # ...and the new CIDR must still be allowed to reach Neo4j.
+        source_ranges = main_tf.split("neo4j_source_ranges =", 1)[1].split(
+            "\n\n", 1
+        )[0]
+        assert "google_compute_subnetwork.worker_egress[0].ip_cidr_range" in (
+            source_ranges
+        )
+
+        # The fallback keeps today's behaviour when Tier 1 is off.
+        worker_local = main_tf.split("worker_egress_subnetwork =", 1)[1].split(
+            "\n  )", 1
+        )[0]
+        assert "data.google_compute_subnetwork.neo4j.id" in worker_local
+
+    def test_worker_egress_cidr_avoids_the_auto_mode_range(self):
+        variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(
+            encoding="utf-8"
+        )
+        block = variables.split('variable "worker_egress_subnet_cidr"', 1)[1].split(
+            "\n}", 1
+        )[0]
+        assert 'default     = "10.61.0.0/24"' in block
+        # A manual subnet on an auto-mode network must be outside 10.128.0.0/9.
+        assert "10.128.0.0/9" in block
 
     def test_tier_flags_are_off_by_default(self):
         variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(encoding="utf-8")
