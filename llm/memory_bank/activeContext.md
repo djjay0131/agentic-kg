@@ -1,11 +1,39 @@
 # Active Context
 
-Last updated: 2026-12-07
+Last updated: 2026-12-10
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
+
+## Tier 1 probe: worker/ingest VPC could not reach the internal broker (2026-12-10, T82)
+
+`fix/broker-tier1-404` fixes Deploy Master 48425176079: `sandbox-check` in the
+ingest Job reported `Tier 1 chat probe failed (404)` with an HTML
+`Error: Page not found`. The HTML is the Google Frontend page, not FastAPI
+(JSON 404) or the Next.js UI, so the request never reached a container. The
+route/prefix (`/internal/experiments/broker/chat`), the broker entrypoint
+(`agentic_kg_api.broker_app:app`) and `EXPERIMENT_BROKER_URL` were all correct.
+
+- **Root cause is the network path, not the route.** The broker is
+  `INGRESS_TRAFFIC_INTERNAL_ONLY`. ADR-0014 built the Private Google Access path
+  only for the *experiment* VPC. The ingest/worker Job (which mints the token,
+  reads usage and runs the deploy probe) runs on the *application* VPC, whose
+  shared `default` subnet has Private Google Access **off** and no private DNS
+  for `*.run.app`, so its call left over managed egress and Cloud Run refused it
+  at the frontend (404 before a container). The staging plan proved PGA was off.
+- **Fix.** Terraform gives the ingest Job its own small, Tier-1-gated egress
+  subnet in the application VPC with Private Google Access on (CIDR added to the
+  Neo4j ingress allow so its database path is unchanged), plus a private DNS zone
+  on the application network scoped to the single broker hostname resolving it to
+  the Private Google Access VIP (`199.36.153.8-.11`). The broker stays
+  internal-only and IAM-only; no shared subnet is imported. Apply required.
+- **Tests.** Build the broker app from the Terraform `args` module path and
+  prove the probe's chat path is a non-404 route with a stubbed upstream; prove
+  every probe URL is a route on that production app; pin the application-VPC
+  DNS + PGA egress-subnet wiring; and report a Google-Frontend 404 as "did not
+  reach a container" instead of implying a route bug.
 
 ## In-app user management: roles replace the IAP allowlist (2026-12-09, T79)
 

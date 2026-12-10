@@ -168,10 +168,15 @@ data "google_compute_subnetwork" "neo4j" {
 
 locals {
   # Default to the subnetwork CIDR so Neo4j is reachable only from inside the
-  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006.
+  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006. When
+  # Tier 1 is on the worker Job egresses from its own PGA subnet, so that CIDR
+  # is allowed too (still a private range, never 0.0.0.0/0).
   neo4j_source_ranges = length(var.neo4j_allowed_source_ranges) > 0 ? (
     var.neo4j_allowed_source_ranges
-  ) : [data.google_compute_subnetwork.neo4j.ip_cidr_range]
+    ) : compact([
+      data.google_compute_subnetwork.neo4j.ip_cidr_range,
+      try(google_compute_subnetwork.worker_egress[0].ip_cidr_range, ""),
+  ])
 
   # Secret IDs are env-scoped once, here, and reused by the containers and the
   # VM bootstrap so prod's `_PROD` suffix cannot drift between them.
@@ -1224,11 +1229,23 @@ resource "google_cloud_run_v2_job" "ingest" {
         }
       }
 
-      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006.
+      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006. When
+      # Tier 1 is on the Job uses the PGA egress subnet instead so the worker's
+      # broker calls (usage read + the deploy sandbox-check) stay inside the VPC.
+      #
+      # `PRIVATE_RANGES_ONLY` (the default) is intentional and sufficient: Cloud
+      # Run routes requests to the Private Google Access VIP ranges
+      # (199.36.153.4/30 and 199.36.153.8/30) through the VPC when the egress
+      # subnet has Private Google Access on, so the broker-host DNS zone plus
+      # this PGA subnet are what put the broker call on the VPC path. Do NOT
+      # switch this to ALL_TRAFFIC: that would pull the Job's public internet
+      # calls (OpenAI, Semantic Scholar, arXiv, PDF hosts, ...) into the VPC and
+      # require a Cloud NAT. See the networking best-practices doc, "Example 2:
+      # Internal traffic to a Google API".
       vpc_access {
         network_interfaces {
           network    = var.network
-          subnetwork = data.google_compute_subnetwork.neo4j.id
+          subnetwork = local.worker_egress_subnetwork
         }
         egress = var.neo4j_vpc_egress
       }
@@ -1928,6 +1945,87 @@ resource "google_dns_record_set" "experiment_run_app" {
   type         = "CNAME"
   ttl          = 300
   rrdatas      = ["private.googleapis.com."]
+}
+
+# The worker identity (the default compute service account) is *also* a broker
+# caller: it mints the run token, reads the authoritative usage, and runs the
+# deploy `sandbox-check` -- and all of that runs in the ingest Job on the
+# *application* VPC, not the experiment VPC. With the broker's
+# `INGRESS_TRAFFIC_INTERNAL_ONLY`, a request that leaves the application VPC
+# over Cloud Run's managed egress is refused by the Google Frontend with an
+# HTML "404 Page not found" before it reaches a container (the 2026-12-09
+# staging deploy failed exactly this way).
+#
+# Two things are needed on the application side, and the existing state has
+# neither: a private DNS entry for the broker hostname, and Private Google
+# Access on the subnet the caller egresses from (the shared `default` subnet has
+# it off). Rather than import and mutate a shared subnet, give the worker its
+# own small egress subnet in the same VPC with Private Google Access on, and run
+# the ingest Job there. The zone is scoped to the single broker hostname so the
+# rest of the application VPC's *.run.app resolution is unchanged, and everything
+# here is gated on Tier 1 and the deterministic run.app URL (an explicit
+# `experiment_broker_url`, for example a PSC endpoint, needs no zone).
+data "google_compute_network" "app" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name = var.network
+}
+
+locals {
+  experiment_broker_host = trimsuffix(
+    trimprefix(local.experiment_broker_url, "https://"),
+    "/",
+  )
+
+  # Where the ingest/worker Job sends its VPC traffic: the PGA egress subnet when
+  # Tier 1 is on (so it can reach the internal-only broker), otherwise the
+  # shared Neo4j subnet exactly as before.
+  worker_egress_subnetwork = coalesce(
+    one(google_compute_subnetwork.worker_egress[*].id),
+    data.google_compute_subnetwork.neo4j.id,
+  )
+}
+
+# A dedicated Cloud Run egress subnet with Private Google Access, so the worker
+# Job can reach the internal-only broker over the Private Google Access VIP.
+# The shared `default` subnet has PGA off; this keeps the change scoped and
+# reversible. Its CIDR is added to the Neo4j ingress allow below so the Job
+# keeps its existing database path.
+resource "google_compute_subnetwork" "worker_egress" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name                     = "agentic-kg-worker-egress-${var.env}"
+  region                   = var.region
+  network                  = data.google_compute_network.app[0].id
+  ip_cidr_range            = var.worker_egress_subnet_cidr
+  private_ip_google_access = true
+}
+
+resource "google_dns_managed_zone" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name        = "agentic-kg-broker-app-${var.env}"
+  dns_name    = "${local.experiment_broker_host}."
+  visibility  = "private"
+  description = "Resolve the broker host to Private Google Access for the application VPC, where the worker/ingest probe runs (ADR-0014)."
+
+  private_visibility_config {
+    networks {
+      network_url = data.google_compute_network.app[0].id
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_dns_record_set" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name         = "${local.experiment_broker_host}."
+  managed_zone = google_dns_managed_zone.experiment_broker_app[0].name
+  type         = "A"
+  ttl          = 300
+  rrdatas      = ["199.36.153.8", "199.36.153.9", "199.36.153.10", "199.36.153.11"]
 }
 
 # =============================================================================
