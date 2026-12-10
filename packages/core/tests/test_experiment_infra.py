@@ -146,9 +146,11 @@ class TestBrokerNetworkAndIdentityPath:
     """The concrete Tier 1 path: a dedicated internal broker over PGA (ADR-0014).
 
     These pin the choice so a later edit cannot silently widen it: the broker is
-    a separate internal-only service, only the experiment SA may invoke it, the
-    experiment VPC resolves *.run.app to the Private Google Access VIP, and the
-    tier switches are off by default.
+    a separate internal-only service, only the experiment SA and the worker
+    identity may invoke it, the experiment VPC and the application VPC both
+    resolve the broker host to the Private Google Access VIP (the worker runs
+    the deploy probe from the application VPC), and the tier switches are off by
+    default.
     """
 
     def test_broker_is_a_separate_internal_only_service(self, main_tf):
@@ -221,6 +223,47 @@ class TestBrokerNetworkAndIdentityPath:
         assert "199.36.153.4/30" in allow
         assert "199.36.153.8/30" in allow
         assert "0.0.0.0/0" not in allow
+
+    def test_worker_vpc_resolves_the_broker_host_to_pga(self, main_tf):
+        """The ingest/worker Job runs the deploy probe from the application VPC.
+
+        The broker is internal-only and the application VPC had no private DNS
+        for ``*.run.app``, so the probe's request left over managed egress and
+        the Google Frontend answered with an HTML 404. The worker identity is a
+        documented broker caller (it mints the token, reads usage and runs
+        ``sandbox-check``), so it needs the same Private Google Access path the
+        experiment VPC has, on the application network.
+        """
+        zone = main_tf.split(
+            'resource "google_dns_managed_zone" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        # Attached to the application network, not just the experiment VPC.
+        assert "data.google_compute_network.app[0].id" in zone
+        # Scoped to the broker's own hostname (no wildcard).
+        assert 'dns_name    = "${local.experiment_broker_host}."' in zone
+        assert "*.${var.region}.run.app." not in zone
+        # The subnet must have PGA, enforced at plan time rather than at deploy.
+        assert (
+            "data.google_compute_subnetwork.neo4j.private_ip_google_access"
+            in zone
+        )
+
+        record = main_tf.split(
+            'resource "google_dns_record_set" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert 'type         = "A"' in record
+        for vip in (
+            "199.36.153.8",
+            "199.36.153.9",
+            "199.36.153.10",
+            "199.36.153.11",
+        ):
+            assert vip in record
+
+        app_network = main_tf.split(
+            'data "google_compute_network" "app"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "name = var.network" in app_network
 
     def test_tier_flags_are_off_by_default(self):
         variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(encoding="utf-8")

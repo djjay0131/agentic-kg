@@ -1930,6 +1930,75 @@ resource "google_dns_record_set" "experiment_run_app" {
   rrdatas      = ["private.googleapis.com."]
 }
 
+# The worker identity (the default compute service account) is *also* a broker
+# caller: it mints the run token, reads the authoritative usage, and runs the
+# deploy `sandbox-check` -- and all of that runs in the ingest Job on the
+# *application* VPC, not the experiment VPC. With the broker's
+# `INGRESS_TRAFFIC_INTERNAL_ONLY`, a request that leaves the application VPC
+# over Cloud Run's managed egress is refused by the Google Frontend with an
+# HTML "404 Page not found" before it reaches a container (the 2026-12-09
+# staging deploy failed exactly this way). Give that identity the same Private
+# Google Access path the experiment VPC already has: a private zone for the
+# broker's own hostname that resolves it to the Private Google Access VIP, so
+# its traffic routes through the VPC and Cloud Run treats it as internal.
+#
+# The zone is scoped to the single broker hostname (A records, no wildcard) so
+# the rest of the application VPC's *.run.app resolution is unchanged, and it
+# is only created for the deterministic run.app URL. An explicit
+# `experiment_broker_url` (for example a PSC endpoint) is reachable as
+# configured and needs no zone here.
+#
+# This needs Private Google Access enabled on the application subnet; the
+# precondition below fails the plan with that instruction instead of leaving a
+# confusing 404 at deploy time. That is a one-time subnet setting, not an IAM
+# or route change.
+data "google_compute_network" "app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name = var.network
+}
+
+locals {
+  experiment_broker_host = trimsuffix(
+    trimprefix(local.experiment_broker_url, "https://"),
+    "/",
+  )
+}
+
+resource "google_dns_managed_zone" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name        = "agentic-kg-broker-app-${var.env}"
+  dns_name    = "${local.experiment_broker_host}."
+  visibility  = "private"
+  description = "Resolve the broker host to Private Google Access for the application VPC, where the worker/ingest probe runs (ADR-0014)."
+
+  private_visibility_config {
+    networks {
+      network_url = data.google_compute_network.app[0].id
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = data.google_compute_subnetwork.neo4j.private_ip_google_access
+      error_message = "Private Google Access must be enabled on the application subnet that the ingest/worker Job uses (${data.google_compute_subnetwork.neo4j.name}) so its broker calls route through the VPC and reach the internal-only broker. Enable it (gcloud compute networks subnets update ${data.google_compute_subnetwork.neo4j.name} --region=${var.region} --enable-private-ip-google-access) and re-plan."
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_dns_record_set" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name         = "${local.experiment_broker_host}."
+  managed_zone = google_dns_managed_zone.experiment_broker_app[0].name
+  type         = "A"
+  ttl          = 300
+  rrdatas      = ["199.36.153.8", "199.36.153.9", "199.36.153.10", "199.36.153.11"]
+}
+
 # =============================================================================
 # Human sign-in — IAP directly on the UI Cloud Run service (ADR-0012)
 # =============================================================================

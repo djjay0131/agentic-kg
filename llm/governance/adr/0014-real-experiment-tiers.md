@@ -356,6 +356,14 @@ The path is concrete:
   `private.googleapis.com`, so the Job reaches the broker without a public
   route and without a new firewall range. IAM, not address range, is what
   limits the Job to this one service.
+- the worker identity runs in the ingest Job on the **application** VPC, so the
+  same Private Google Access path must exist there too: a private DNS zone for
+  the broker's hostname resolves it to the Private Google Access VIP, and the
+  application subnet must have Private Google Access enabled. Without it the
+  internal-only broker answers the worker/probe with the Google Frontend's HTML
+  "404 Page not found" before a container is reached, as the 2026-12-09 staging
+  deploy showed. The zone is scoped to the one broker hostname so the rest of
+  the application VPC's `*.run.app` resolution is unchanged.
 
 The experiment VPC still has no route to Neo4j or the application network, and
 the user-facing API is unchanged *except* that it no longer mounts the broker

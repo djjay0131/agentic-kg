@@ -155,6 +155,36 @@ class TestTierProbes:
         assert report.ok is False
         assert report.category == "cap_not_enforced"
 
+    def test_frontend_404_is_reported_as_unreachable_not_a_route_bug(self):
+        # The 2026-12-09 staging deploy: the request left over managed egress,
+        # so the internal-only broker's Google Frontend answered with an HTML
+        # 404. It is a network-path failure, not a missing FastAPI route.
+        frontend_page = (
+            "<html><head><title>404 Page not found</title></head>"
+            "<body><h1>Error: Page not found</h1>"
+            "<h2>The requested URL was not found on this server.</h2></body></html>"
+        )
+
+        class _Frontend404(_Response):
+            def __init__(self) -> None:
+                super().__init__(404)
+                self.text = frontend_page
+
+        class _Http:
+            def post(self, url, *, headers, json, timeout):
+                return _Frontend404()
+
+        config = _config()
+        config.broker_url = "http://broker.test"
+        config.broker_token_secret = "secret"
+        config.allowed_models = ["gpt-6.2-sol", "text-embedding-3-small"]
+        report = run_tier1_check(config, http=_Http())
+        assert report.ok is False
+        assert report.category == "broker_error"
+        assert "Google Frontend" in report.message
+        assert "did not reach a container" in report.message
+        assert "VPC/Private Google Access" in report.message
+
     def test_tier_two_probe_loads_a_fixture(self, monkeypatch):
         monkeypatch.setenv("EXPERIMENT_DATASETS_MANIFEST", str(MANIFEST))
         config = _config()

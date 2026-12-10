@@ -1786,6 +1786,7 @@ def run_tier1_check(
                 message=(
                     "Tier 1 chat probe failed "
                     f"({chat.status_code}): {_probe_detail(chat)}"
+                    f"{_broker_unreachable_hint(chat)}"
                 ),
             )
         embed = call(
@@ -1800,6 +1801,7 @@ def run_tier1_check(
                 message=(
                     "Tier 1 embedding probe failed "
                     f"({embed.status_code}): {_probe_detail(embed)}"
+                    f"{_broker_unreachable_hint(embed)}"
                 ),
             )
         over = call(
@@ -1851,6 +1853,40 @@ def _probe_detail(response: Any) -> str:
         return str(response.text)[:300]
     except Exception:  # noqa: BLE001 - detail is best effort
         return ""
+
+
+_FRONTEND_404_MARKERS = (
+    "<title>404 page not found</title>",
+    "<h1>error: page not found</h1>",
+    "the requested url was not found on this server",
+)
+
+
+def _is_google_frontend_404(response: Any) -> bool:
+    """True when the body is the Google Frontend 404, not a FastAPI response.
+
+    A Cloud Run service with ``INGRESS_TRAFFIC_INTERNAL_ONLY`` refuses a request
+    that arrives over managed egress with an HTML "Page not found" page from
+    Google Frontend, *before* any container runs. That is a network-path
+    failure, not a missing route: FastAPI's own 404 is JSON
+    (``{"detail": "Not Found"}``). Naming the difference keeps a later
+    deployment from chasing a route/prefix that was never wrong.
+    """
+    try:
+        body = str(response.text).lower()
+    except Exception:  # noqa: BLE001 - a missing body is not this case
+        return False
+    return any(marker in body for marker in _FRONTEND_404_MARKERS)
+
+
+def _broker_unreachable_hint(response: Any) -> str:
+    if not _is_google_frontend_404(response):
+        return ""
+    return (
+        "; the HTML 'Page not found' is the Google Frontend, not the broker, so "
+        "the request did not reach a container: the internal-only broker must be "
+        "reached over the VPC/Private Google Access path from this Job's network"
+    )
 
 
 def run_tier2_check(config: SandboxConfig) -> TierCheckReport:
