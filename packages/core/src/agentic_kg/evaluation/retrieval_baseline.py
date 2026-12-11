@@ -539,6 +539,7 @@ class ArmResult:
     definition: str
     scores: dict[str, dict[str, float]] | None = None
     note: str | None = None
+    coverage: dict[str, Any] | None = None
 
     @property
     def available(self) -> bool:
@@ -604,6 +605,7 @@ class GraphArmData:
     candidate_texts: dict[str, str]
     candidate_passages: dict[str, tuple[str, ...]]
     relations: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    candidate_papers: frozenset[str] = frozenset()
 
 
 def score_graph_arm(
@@ -612,6 +614,7 @@ def score_graph_arm(
     data: GraphArmData,
     *,
     k: int = DEFAULT_K,
+    coverage: dict[str, Any] | None = None,
 ) -> ArmResult:
     """Arm B: BM25 of the question against the candidates evidenced in a passage."""
     definition = (
@@ -627,6 +630,7 @@ def score_graph_arm(
                 "the deterministic ledger arm produced no candidates, so there is "
                 "no graph evidence to rank; reported as unavailable, not as zeros"
             ),
+            coverage=coverage,
         )
 
     candidate_ids = sorted(data.candidate_texts)
@@ -660,7 +664,7 @@ def score_graph_arm(
         for passage in all_passages(passages_by_slug):
             passage_scores.setdefault(passage.fragment, 0.0)
         scores[question.id] = passage_scores
-    return ArmResult(name="B", definition=definition, scores=scores)
+    return ArmResult(name="B", definition=definition, scores=scores, coverage=coverage)
 
 
 def build_graph_arm(
@@ -778,7 +782,13 @@ def build_graph_arm(
         return ArmResult(name="B", definition=definition, scores=None, note=built.reason)
 
     data = _graph_arm_data(built.output, passages_by_slug)
-    return score_graph_arm(question_set, passages_by_slug, data, k=k)
+    coverage = {
+        "papers_with_candidates": sorted(data.candidate_papers),
+        "papers": sorted(corpus),
+    }
+    return score_graph_arm(
+        question_set, passages_by_slug, data, k=k, coverage=coverage
+    )
 
 
 def _graph_arm_data(
@@ -788,6 +798,7 @@ def _graph_arm_data(
     evidence = dict(output.evidence)
     candidate_texts: dict[str, str] = {}
     candidate_passages: dict[str, tuple[str, ...]] = {}
+    candidate_papers: set[str] = set()
     reference_to_candidate: dict[str, str] = {}
 
     for candidate in output.candidates:
@@ -806,6 +817,8 @@ def _graph_arm_data(
                 continue
             locator = getattr(item, "source_locator", "") or ""
             slug = locator.split(":", 1)[1] if locator.startswith("paper:") else ""
+            if slug:
+                candidate_papers.add(slug)
             passage = _locate_passage(
                     passages_by_slug.get(slug, ()), getattr(item, "content", None)
                 )
@@ -831,6 +844,7 @@ def _graph_arm_data(
         candidate_texts=candidate_texts,
         candidate_passages=candidate_passages,
         relations=tuple(sorted(set(relations))),
+        candidate_papers=frozenset(candidate_papers),
     )
 
 
@@ -1196,6 +1210,7 @@ def build_report(
             "definition": arm.definition,
             "available": arm.available,
             "note": arm.note,
+            "coverage": arm.coverage,
         }
         for arm in arms
     }
@@ -1365,37 +1380,50 @@ def _paired_table(report: Mapping[str, Any], level: str) -> list[str]:
 
 def _d87_reading(report: Mapping[str, Any]) -> str:
     block = report["paired"]["passage"].get("C-A", {}).get(f"ndcg@{NDCG_CUTOFF}", {})
+    paper_block = report["paired"]["paper"].get("C-A", {}).get(f"ndcg@{NDCG_CUTOFF}", {})
     mean = block.get("mean")
     low, high = block.get("ci_low"), block.get("ci_high")
+    paper_mean = paper_block.get("mean")
+    paper_low, paper_high = paper_block.get("ci_low"), paper_block.get("ci_high")
+
     if mean is None or low is None or high is None:
-        return (
+        reading = (
             "**D-8.7 reading:** the fused-vs-full-text nDCG@10 difference cannot be "
             "bounded on this run (an interval is unavailable), so there is no measured "
             "gain to justify the expensive layers."
         )
-    if low <= 0.0 <= high:
-        return (
+    elif low <= 0.0 <= high:
+        reading = (
             f"**D-8.7 reading:** the fused arm's nDCG@10 gain over full text is not "
-            f"distinguishable from zero on this draft set (mean {mean:+.3f}, 95% "
-            f"interval [{low:+.3f}, {high:+.3f}] includes 0). Per D-8.7, item 3 proceeds "
-            "only as far as its shadow phase, and items 4b and 9 stay parked until a "
-            "larger corpus is measured."
+            f"distinguishable from zero on this draft set (passage level mean "
+            f"{mean:+.3f}, 95% interval [{low:+.3f}, {high:+.3f}] includes 0). Per "
+            "D-8.7, item 3 proceeds only as far as its shadow phase, and items 4b and 9 "
+            "stay parked until a larger corpus is measured."
         )
-    if high < 0.0:
-        return (
+    elif high < 0.0:
+        reading = (
             f"**D-8.7 reading:** the fused arm is worse than full text on nDCG@10 and "
-            f"the difference excludes zero (mean {mean:+.3f}, 95% interval "
+            f"the difference excludes zero (passage level mean {mean:+.3f}, 95% interval "
             f"[{low:+.3f}, {high:+.3f}]). There is no measured gain to build on, so the "
             "premise for spending on the later schema layers is absent: item 3 does not "
-            "proceed past its shadow phase and items 4b and 9 stay parked. The set is "
-            "still provisional, so the reading is provisional too."
+            "proceed past its shadow phase and items 4b and 9 stay parked."
         )
-    return (
-        f"**D-8.7 reading:** the fused arm's nDCG@10 is higher than full text with an "
-        f"interval that excludes zero (mean {mean:+.3f}, 95% interval "
-        f"[{low:+.3f}, {high:+.3f}]). The measured gain is real on this draft set; the "
-        "set is still provisional, so the reading is provisional too."
-    )
+    else:
+        reading = (
+            f"**D-8.7 reading:** the fused arm's nDCG@10 is higher than full text with an "
+            f"interval that excludes zero (passage level mean {mean:+.3f}, 95% interval "
+            f"[{low:+.3f}, {high:+.3f}]). The measured gain justifies the shadow phase; "
+            "it does not by itself justify the later schema layers."
+        )
+
+    if paper_mean is not None and paper_low is not None and paper_high is not None:
+        reading += (
+            f" At paper level the C−A nDCG@10 difference is {paper_mean:+.3f} "
+            f"(95% interval [{paper_low:+.3f}, {paper_high:+.3f}])."
+        )
+    if report["questions"]["provisional"]:
+        reading += " The set is still provisional, so the reading is provisional too."
+    return reading
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
@@ -1448,6 +1476,18 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         "There is no dense arm (D-8.4) and no pass threshold (D-8.6). Unanswerable "
         "questions are excluded from ranking metrics and reported separately (D-8.3).",
         "",
+    ]
+    coverage = (report["arms"].get("B") or {}).get("coverage")
+    if coverage:
+        covered = coverage.get("papers_with_candidates") or []
+        papers = coverage.get("papers") or []
+        lines += [
+            f"Arm B had ledger candidates for {len(covered)} of {len(papers)} papers "
+            f"({', '.join(covered) if covered else 'none'}); the replay fixture is a stub "
+            "for the rest, which depresses arm B honestly rather than silently.",
+            "",
+        ]
+    lines += [
         "## Passage-level metrics",
         "",
     ]
