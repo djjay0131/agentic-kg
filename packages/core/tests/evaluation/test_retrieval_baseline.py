@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 from agentic_kg.evaluation.retrieval_baseline import (
@@ -202,3 +203,50 @@ def test_fusion_is_order_independent() -> None:
     assert reciprocal_rank_fusion(ranking_a, ranking_b) == reciprocal_rank_fusion(
         ranking_b, ranking_a
     )
+
+
+# --------------------------------------------------------------------------
+# The fixture set and its reference checker agree with this module's loader
+# --------------------------------------------------------------------------
+
+CHAIN_ROOT = (
+    Path(__file__).resolve().parents[1]
+    / "extraction"
+    / "fixtures"
+    / "ground_truth_chain"
+)
+
+
+def test_fixture_question_set_validates_and_is_stamped() -> None:
+    from agentic_kg.evaluation.retrieval_baseline import load_corpus_texts, load_questions
+
+    corpus = load_corpus_texts(CHAIN_ROOT)
+    question_set = load_questions(CHAIN_ROOT / "questions.v1.yml", corpus)
+    assert question_set.status == "draft"
+    assert question_set.provisional
+    assert question_set.sha256 == (
+        "56629cf3f5037daffb01ed2e6e0ba96bb9f370460b8f64c630838c1f08b20afc"
+    )
+    assert len(question_set.questions) == 30
+    assert len(question_set.answerable) == 27
+    assert len(question_set.unanswerable) == 3
+
+
+def test_the_reference_checker_accepts_the_same_fixture() -> None:
+    import importlib.util
+
+    from agentic_kg.evaluation.retrieval_baseline import load_corpus_texts, load_questions
+
+    spec = importlib.util.spec_from_file_location(
+        "ground_truth_chain_check_questions", CHAIN_ROOT / "check_questions.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.main([str(CHAIN_ROOT / "questions.v1.yml")]) == 0
+    # The module's own loader accepts the same file, so the two checks cannot
+    # silently disagree about what a valid question set is.
+    assert load_questions(
+        CHAIN_ROOT / "questions.v1.yml", load_corpus_texts(CHAIN_ROOT)
+    ).status == "draft"
