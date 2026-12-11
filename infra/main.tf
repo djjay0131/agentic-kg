@@ -168,10 +168,15 @@ data "google_compute_subnetwork" "neo4j" {
 
 locals {
   # Default to the subnetwork CIDR so Neo4j is reachable only from inside the
-  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006.
+  # VPC (Cloud Run Direct VPC egress sources from this range). ADR-0006. When
+  # Tier 1 is on the worker Job egresses from its own PGA subnet, so that CIDR
+  # is allowed too (still a private range, never 0.0.0.0/0).
   neo4j_source_ranges = length(var.neo4j_allowed_source_ranges) > 0 ? (
     var.neo4j_allowed_source_ranges
-  ) : [data.google_compute_subnetwork.neo4j.ip_cidr_range]
+    ) : compact([
+      data.google_compute_subnetwork.neo4j.ip_cidr_range,
+      try(google_compute_subnetwork.worker_egress[0].ip_cidr_range, ""),
+  ])
 
   # Secret IDs are env-scoped once, here, and reused by the containers and the
   # VM bootstrap so prod's `_PROD` suffix cannot drift between them.
@@ -207,6 +212,38 @@ locals {
   # never a credential. The API treats it as "auth not configured" and returns
   # 503 on gated routes until the rotation Job installs a real version.
   api_key_placeholder = "unset-seed-not-an-api-key"
+
+  # In-app user bootstrap (ADR-0016). Bootstrap is data, not IAM: Terraform
+  # passes emails to the API, which ensures each exists. When no explicit admin
+  # list is set the already-public `app_allowed_members` list is reused (first
+  # entry admin, the rest reviewers), so no new personal email is committed.
+  app_allowed_human_emails = [
+    for member in var.app_allowed_members : trimprefix(member, "user:")
+    if startswith(member, "user:")
+  ]
+  app_admin_bootstrap_emails = (
+    length(var.app_admin_bootstrap) > 0
+    ? var.app_admin_bootstrap
+    : (
+      length(local.app_allowed_human_emails) > 0
+      ? [local.app_allowed_human_emails[0]]
+      : []
+    )
+  )
+  app_derived_reviewer_emails = (
+    length(var.app_admin_bootstrap) > 0 || length(local.app_allowed_human_emails) == 0
+    ? []
+    : slice(
+      local.app_allowed_human_emails,
+      1,
+      length(local.app_allowed_human_emails)
+    )
+  )
+  app_bootstrap_reviewer_emails = distinct(concat(
+    local.app_derived_reviewer_emails,
+    var.app_bootstrap_reviewers,
+    var.app_iap_enabled ? [one(google_service_account.e2e[*].email)] : [],
+  ))
 
   # Experiment tier 1/2 enablement (ADR-0014 amendment). One flag per tier,
   # false by default. Flipping tier1 creates the broker service, its identity,
@@ -388,6 +425,17 @@ resource "google_secret_manager_secret" "experiment_broker_token" {
 
   replication {
     auto {}
+  }
+
+  # rotate-experiment-broker-token.yml owns the `previous` version alias at run
+  # time: it points the alias at the superseded key so the broker verifies the
+  # current and previous keys while cutting over. Terraform declares no alias,
+  # so an apply would otherwise clear it (the 2026-12-09 concurrent apply
+  # dropped `version_aliases.previous = "1"`). The API_KEY, Neo4j and vendor-key
+  # secrets set no alias — their workflows only add/disable versions — so only
+  # this container needs the guard.
+  lifecycle {
+    ignore_changes = [version_aliases]
   }
 
   depends_on = [google_project_service.apis]
@@ -576,6 +624,28 @@ resource "google_cloud_run_v2_service" "api" {
           name  = "IAP_AUDIENCE"
           value = "/projects/${data.google_project.current.number}/locations/${var.region}/services/${local.ui_service_name}"
         }
+      }
+
+      # In-app user bootstrap (ADR-0016). The API ensures each email exists on
+      # startup, idempotently and audited. This is data, not an IAM change; the
+      # post-deploy test service account is seeded as a reviewer so the browser
+      # suite keeps passing.
+      env {
+        name  = "APP_ADMIN_BOOTSTRAP"
+        value = join(",", local.app_admin_bootstrap_emails)
+      }
+
+      env {
+        name  = "APP_BOOTSTRAP_REVIEWERS"
+        value = join(",", compact(local.app_bootstrap_reviewer_emails))
+      }
+
+      # A private-API machine caller is a viewer by default; its only mutating
+      # access is the explicit MACHINE_ALLOWED_ROUTES set in the app
+      # (authorisation.py) and it can never perform a human-decision route.
+      env {
+        name  = "AUTH_MACHINE_ROLE"
+        value = "viewer"
       }
 
       # GCP config for Cloud Run Jobs trigger
@@ -1159,11 +1229,23 @@ resource "google_cloud_run_v2_job" "ingest" {
         }
       }
 
-      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006.
+      # Direct VPC egress: same private path to Neo4j as the API. ADR-0006. When
+      # Tier 1 is on the Job uses the PGA egress subnet instead so the worker's
+      # broker calls (usage read + the deploy sandbox-check) stay inside the VPC.
+      #
+      # `PRIVATE_RANGES_ONLY` (the default) is intentional and sufficient: Cloud
+      # Run routes requests to the Private Google Access VIP ranges
+      # (199.36.153.4/30 and 199.36.153.8/30) through the VPC when the egress
+      # subnet has Private Google Access on, so the broker-host DNS zone plus
+      # this PGA subnet are what put the broker call on the VPC path. Do NOT
+      # switch this to ALL_TRAFFIC: that would pull the Job's public internet
+      # calls (OpenAI, Semantic Scholar, arXiv, PDF hosts, ...) into the VPC and
+      # require a Cloud NAT. See the networking best-practices doc, "Example 2:
+      # Internal traffic to a Google API".
       vpc_access {
         network_interfaces {
           network    = var.network
-          subnetwork = data.google_compute_subnetwork.neo4j.id
+          subnetwork = local.worker_egress_subnetwork
         }
         egress = var.neo4j_vpc_egress
       }
@@ -1865,6 +1947,87 @@ resource "google_dns_record_set" "experiment_run_app" {
   rrdatas      = ["private.googleapis.com."]
 }
 
+# The worker identity (the default compute service account) is *also* a broker
+# caller: it mints the run token, reads the authoritative usage, and runs the
+# deploy `sandbox-check` -- and all of that runs in the ingest Job on the
+# *application* VPC, not the experiment VPC. With the broker's
+# `INGRESS_TRAFFIC_INTERNAL_ONLY`, a request that leaves the application VPC
+# over Cloud Run's managed egress is refused by the Google Frontend with an
+# HTML "404 Page not found" before it reaches a container (the 2026-12-09
+# staging deploy failed exactly this way).
+#
+# Two things are needed on the application side, and the existing state has
+# neither: a private DNS entry for the broker hostname, and Private Google
+# Access on the subnet the caller egresses from (the shared `default` subnet has
+# it off). Rather than import and mutate a shared subnet, give the worker its
+# own small egress subnet in the same VPC with Private Google Access on, and run
+# the ingest Job there. The zone is scoped to the single broker hostname so the
+# rest of the application VPC's *.run.app resolution is unchanged, and everything
+# here is gated on Tier 1 and the deterministic run.app URL (an explicit
+# `experiment_broker_url`, for example a PSC endpoint, needs no zone).
+data "google_compute_network" "app" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name = var.network
+}
+
+locals {
+  experiment_broker_host = trimsuffix(
+    trimprefix(local.experiment_broker_url, "https://"),
+    "/",
+  )
+
+  # Where the ingest/worker Job sends its VPC traffic: the PGA egress subnet when
+  # Tier 1 is on (so it can reach the internal-only broker), otherwise the
+  # shared Neo4j subnet exactly as before.
+  worker_egress_subnetwork = coalesce(
+    one(google_compute_subnetwork.worker_egress[*].id),
+    data.google_compute_subnetwork.neo4j.id,
+  )
+}
+
+# A dedicated Cloud Run egress subnet with Private Google Access, so the worker
+# Job can reach the internal-only broker over the Private Google Access VIP.
+# The shared `default` subnet has PGA off; this keeps the change scoped and
+# reversible. Its CIDR is added to the Neo4j ingress allow below so the Job
+# keeps its existing database path.
+resource "google_compute_subnetwork" "worker_egress" {
+  count = local.experiment_tier1_enabled ? 1 : 0
+
+  name                     = "agentic-kg-worker-egress-${var.env}"
+  region                   = var.region
+  network                  = data.google_compute_network.app[0].id
+  ip_cidr_range            = var.worker_egress_subnet_cidr
+  private_ip_google_access = true
+}
+
+resource "google_dns_managed_zone" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name        = "agentic-kg-broker-app-${var.env}"
+  dns_name    = "${local.experiment_broker_host}."
+  visibility  = "private"
+  description = "Resolve the broker host to Private Google Access for the application VPC, where the worker/ingest probe runs (ADR-0014)."
+
+  private_visibility_config {
+    networks {
+      network_url = data.google_compute_network.app[0].id
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_dns_record_set" "experiment_broker_app" {
+  count = local.experiment_tier1_enabled && var.experiment_bucket != "" && var.experiment_broker_url == "" ? 1 : 0
+
+  name         = "${local.experiment_broker_host}."
+  managed_zone = google_dns_managed_zone.experiment_broker_app[0].name
+  type         = "A"
+  ttl          = 300
+  rrdatas      = ["199.36.153.8", "199.36.153.9", "199.36.153.10", "199.36.153.11"]
+}
+
 # =============================================================================
 # Human sign-in — IAP directly on the UI Cloud Run service (ADR-0012)
 # =============================================================================
@@ -1887,15 +2050,41 @@ resource "google_project_service_identity" "iap" {
   depends_on = [google_project_service.apis]
 }
 
+# ADR-0016: with app_open_sign_in = false the per-email allowlist is used
+# exactly as before. With it true the application decides authorisation, so IAP
+# admits any authenticated Google account. Google's IAP documentation says
+# allAuthenticatedUsers means "anyone who is authenticated with a Google account
+# or a service account":
+# https://cloud.google.com/iap/docs/managing-access#public_access
 resource "google_iap_web_cloud_run_service_iam_member" "iap_web_user" {
   provider = google-beta
-  for_each = var.app_iap_enabled ? toset(var.app_allowed_members) : toset([])
+  for_each = (
+    var.app_iap_enabled && !var.app_open_sign_in
+    ? toset(var.app_allowed_members)
+    : toset([])
+  )
 
   project                = var.project_id
   location               = var.region
   cloud_run_service_name = google_cloud_run_v2_service.ui.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = each.value
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_service_identity.iap,
+  ]
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "iap_web_all_authenticated" {
+  provider = google-beta
+  count    = var.app_iap_enabled && var.app_open_sign_in ? 1 : 0
+
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.ui.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "allAuthenticatedUsers"
 
   depends_on = [
     google_project_service.apis,
@@ -2400,6 +2589,15 @@ resource "google_cloud_run_v2_job" "rotate_broker_token" {
       template[0].template[0].containers[0].image,
       template[0].labels,
       template[0].annotations,
+      # rotate-experiment-broker-token.yml re-pins the container on every run
+      # with `--command=python --args=-m,agentic_kg.rotate_broker_token_gcp`,
+      # so the workflow owns this command/args split. Terraform declares the
+      # same entrypoint as one `command` list; without ignoring both, an apply
+      # rewrites the split (the 2026-12-09 concurrent apply reset `args`) and a
+      # half-applied change can run the module twice. The workflow does not
+      # touch `env`, so env stays managed here.
+      template[0].template[0].containers[0].command,
+      template[0].template[0].containers[0].args,
     ]
   }
 

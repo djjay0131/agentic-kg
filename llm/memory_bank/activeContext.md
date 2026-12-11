@@ -1,11 +1,77 @@
 # Active Context
 
-Last updated: 2026-12-07
+Last updated: 2026-12-10
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
+
+## Tier 1 probe: worker/ingest VPC could not reach the internal broker (2026-12-10, T82)
+
+`fix/broker-tier1-404` fixes Deploy Master 48425176079: `sandbox-check` in the
+ingest Job reported `Tier 1 chat probe failed (404)` with an HTML
+`Error: Page not found`. The HTML is the Google Frontend page, not FastAPI
+(JSON 404) or the Next.js UI, so the request never reached a container. The
+route/prefix (`/internal/experiments/broker/chat`), the broker entrypoint
+(`agentic_kg_api.broker_app:app`) and `EXPERIMENT_BROKER_URL` were all correct.
+
+- **Root cause is the network path, not the route.** The broker is
+  `INGRESS_TRAFFIC_INTERNAL_ONLY`. ADR-0014 built the Private Google Access path
+  only for the *experiment* VPC. The ingest/worker Job (which mints the token,
+  reads usage and runs the deploy probe) runs on the *application* VPC, whose
+  shared `default` subnet has Private Google Access **off** and no private DNS
+  for `*.run.app`, so its call left over managed egress and Cloud Run refused it
+  at the frontend (404 before a container). The staging plan proved PGA was off.
+- **Fix.** Terraform gives the ingest Job its own small, Tier-1-gated egress
+  subnet in the application VPC with Private Google Access on (CIDR added to the
+  Neo4j ingress allow so its database path is unchanged), plus a private DNS zone
+  on the application network scoped to the single broker hostname resolving it to
+  the Private Google Access VIP (`199.36.153.8-.11`). The broker stays
+  internal-only and IAM-only; no shared subnet is imported. Apply required.
+- **Tests.** Build the broker app from the Terraform `args` module path and
+  prove the probe's chat path is a non-404 route with a stubbed upstream; prove
+  every probe URL is a route on that production app; pin the application-VPC
+  DNS + PGA egress-subnet wiring; and report a Google-Frontend 404 as "did not
+  reach a container" instead of implying a route bug.
+
+## In-app user management: roles replace the IAP allowlist (2026-12-09, T79)
+
+`feat/in-app-users` (ADR-0016, spec `llm/features/in-app-users.md`) moves staging
+authorisation from Terraform's per-email IAP allowlist into the application. IAP
+still authenticates every request (ADR-0012 transport unchanged); the app decides
+who is authorised and with which role.
+
+- **Data model** in the Neo4j application namespace (never canonical, never a
+  KGCS candidate): `App__User`, `App__AccessRequest`, append-only
+  `App__UserAudit`. Email is normalised and unique; at most one pending request
+  per email; schema version 9 adds the constraints via `SchemaManager`.
+- **Roles** viewer < reviewer < admin, enforced server-side by one global
+  FastAPI dependency and an explicit route table. An unauthorised verified IAP
+  identity gets `403 not_authorised` everywhere except `/api/me`,
+  `/api/auth/me`, `/api/access-requests*`. Store down → `503`. Last-admin and
+  self-demotion guards → `409`. `AUTH_MODE=dev` still maps `X-User-ID` to an
+  admin. **Approvals are human decisions:** each rule has a `human_required`
+  marker; a machine caller (Cloud Run ID token, no IAP assertion) gets
+  `403 human_required` on review/research-gate/checkpoint/retry/admin routes
+  whatever its role. Machine callers default to `viewer` and may use only the
+  explicit `MACHINE_ALLOWED_ROUTES` set (`POST /api/search`,
+  `POST /api/agents/workflows`, `DELETE /api/agents/workflows/{run_id}`).
+- **Endpoints**: `GET /api/me`, `POST /api/access-requests`, and admin
+  `/api/admin/users` + `/api/admin/access-requests`.
+- **Bootstrap without committing emails**: Terraform passes
+  `APP_ADMIN_BOOTSTRAP` / `APP_BOOTSTRAP_REVIEWERS`; staging derives them from
+  the already-public `app_allowed_members` and always seeds the Playwright e2e
+  service account as a reviewer. Bootstrap is idempotent, audited, never demotes.
+- **IAP** gains `app_open_sign_in` (staging **false** in this change): it can
+  grant `allAuthenticatedUsers` instead of the per-email list, but opening
+  sign-in is a separate one-line follow-up after the users exist, so this PR's
+  plan destroys zero per-email bindings. Deployment order: apply bootstrap env
+  from the branch first (image in `ignore_changes`), merge, then flip
+  `app_open_sign_in = true`. If code deploys before the env, the API logs one
+  ERROR and returns `503 authorisation_not_bootstrapped` (`/ready` reports
+  `authorisation_bootstrapped: false`), never a silent 403. Runbook:
+  `docs/operations/adding-a-tester.md`.
 
 ## Slow-starting worker + retryable dispatch failure (2026-12-07, T75)
 

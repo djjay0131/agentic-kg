@@ -271,6 +271,11 @@ class TestDecision:
 
         item = make_item()
         service.items[item.id] = item
+        # ADR-0016: a verified identity must have an active AppUser with a role
+        # that can approve. Seed a reviewer in the test store.
+        from agentic_kg_api.authorisation import get_user_store
+
+        get_user_store().add_user("reviewer@vt.edu", "reviewer", actor="test")
         token = make_token(signer, email="reviewer@vt.edu")
         response = client.post(
             f"/api/review/{item.id}",

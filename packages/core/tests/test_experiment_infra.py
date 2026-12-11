@@ -142,13 +142,29 @@ class TestExperimentImage:
         assert "gcloud run jobs update agentic-kg-experiment-staging" in deploy
 
 
+def _vpc_access_block(resource: str) -> str:
+    """Return the first ``vpc_access { ... }`` block in ``resource``."""
+    start = resource.index("vpc_access {")
+    depth = 0
+    for index in range(start, len(resource)):
+        if resource[index] == "{":
+            depth += 1
+        elif resource[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return resource[start : index + 1]
+    raise AssertionError("unbalanced vpc_access block")
+
+
 class TestBrokerNetworkAndIdentityPath:
     """The concrete Tier 1 path: a dedicated internal broker over PGA (ADR-0014).
 
     These pin the choice so a later edit cannot silently widen it: the broker is
-    a separate internal-only service, only the experiment SA may invoke it, the
-    experiment VPC resolves *.run.app to the Private Google Access VIP, and the
-    tier switches are off by default.
+    a separate internal-only service, only the experiment SA and the worker
+    identity may invoke it, the experiment VPC and the application VPC both
+    resolve the broker host to the Private Google Access VIP (the worker runs
+    the deploy probe from the application VPC), and the tier switches are off by
+    default.
     """
 
     def test_broker_is_a_separate_internal_only_service(self, main_tf):
@@ -222,6 +238,146 @@ class TestBrokerNetworkAndIdentityPath:
         assert "199.36.153.8/30" in allow
         assert "0.0.0.0/0" not in allow
 
+    def test_worker_vpc_resolves_the_broker_host_to_pga(self, main_tf):
+        """The ingest/worker Job runs the deploy probe from the application VPC.
+
+        The broker is internal-only and the application VPC had no private DNS
+        for ``*.run.app`` and no Private Google Access, so the probe's request
+        left over managed egress and the Google Frontend answered with an HTML
+        404. The worker identity is a documented broker caller (it mints the
+        token, reads usage and runs ``sandbox-check``), so it needs the same
+        Private Google Access path the experiment VPC has, on the application
+        network -- without importing and mutating the shared ``default`` subnet.
+        """
+        zone = main_tf.split(
+            'resource "google_dns_managed_zone" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        # Attached to the application network, not just the experiment VPC.
+        assert "data.google_compute_network.app[0].id" in zone
+        # Scoped to the broker's own hostname (no wildcard).
+        assert 'dns_name    = "${local.experiment_broker_host}."' in zone
+        assert "*.${var.region}.run.app." not in zone
+
+        record = main_tf.split(
+            'resource "google_dns_record_set" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert 'type         = "A"' in record
+        for vip in (
+            "199.36.153.8",
+            "199.36.153.9",
+            "199.36.153.10",
+            "199.36.153.11",
+        ):
+            assert vip in record
+
+        app_network = main_tf.split(
+            'data "google_compute_network" "app"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "name = var.network" in app_network
+
+    def test_worker_egress_subnet_has_private_google_access(self, main_tf):
+        subnet = main_tf.split(
+            'resource "google_compute_subnetwork" "worker_egress"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "private_ip_google_access = true" in subnet
+        assert "data.google_compute_network.app[0].id" in subnet
+        assert "var.worker_egress_subnet_cidr" in subnet
+
+        # The ingest Job must egress from it when Tier 1 is on.
+        ingest = main_tf.split(
+            'resource "google_cloud_run_v2_job" "ingest"', 1
+        )[1].split('\nresource "', 1)[0]
+        assert "subnetwork = local.worker_egress_subnetwork" in ingest
+
+        # ...and the new CIDR must still be allowed to reach Neo4j.
+        source_ranges = main_tf.split("neo4j_source_ranges =", 1)[1].split(
+            "\n\n", 1
+        )[0]
+        assert "google_compute_subnetwork.worker_egress[0].ip_cidr_range" in (
+            source_ranges
+        )
+
+        # The fallback keeps today's behaviour when Tier 1 is off.
+        worker_local = main_tf.split("worker_egress_subnetwork =", 1)[1].split(
+            "\n  )", 1
+        )[0]
+        assert "data.google_compute_subnetwork.neo4j.id" in worker_local
+
+    def test_worker_egress_cidr_avoids_the_auto_mode_range(self):
+        variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(
+            encoding="utf-8"
+        )
+        block = variables.split('variable "worker_egress_subnet_cidr"', 1)[1].split(
+            "\n}", 1
+        )[0]
+        assert 'default     = "10.61.0.0/24"' in block
+        # A manual subnet on an auto-mode network must be outside 10.128.0.0/9.
+        assert "10.128.0.0/9" in block
+
+    def test_broker_callers_route_the_pga_vip_into_the_vpc(self, main_tf):
+        """Every Cloud Run workload that calls the internal-only broker must
+        send the Private Google Access VIP (``199.36.153.8/30``) into the VPC.
+
+        This is deliberately *not* an "``ALL_TRAFFIC`` is required" assertion.
+        With Direct VPC egress, the default ``private-ranges-only`` already
+        routes requests to ``199.36.153.4/30`` and ``199.36.153.8/30`` through
+        the VPC when the egress subnet has Private Google Access on (Cloud Run
+        networking best practices, "Example 2: Internal traffic to a Google
+        API"). So the invariant is the combination: a PGA-enabled egress subnet
+        *and* a private DNS name resolving the broker host to a PGA VIP. The
+        experiment Job uses ``ALL_TRAFFIC`` for its internet-deny isolation; the
+        ingest Job keeps ``private-ranges-only`` so its public internet calls
+        stay on managed egress and need no Cloud NAT.
+        """
+        variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(encoding="utf-8")
+        egress_var = variables.split('variable "neo4j_vpc_egress"', 1)[1].split(
+            "\n}", 1
+        )[0]
+        assert 'default     = "PRIVATE_RANGES_ONLY"' in egress_var
+
+        # --- The sandbox Job runs generated Tier 1 scripts that call the broker.
+        experiment = main_tf.split(
+            'resource "google_cloud_run_v2_job" "experiment"', 1
+        )[1].split('\nresource "', 1)[0]
+        assert 'egress = "ALL_TRAFFIC"' in _vpc_access_block(experiment)
+        experiment_subnet = main_tf.split(
+            'resource "google_compute_subnetwork" "experiments"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "private_ip_google_access = true" in experiment_subnet
+
+        # --- The ingest Job (worker usage read + deploy sandbox-check) calls it.
+        ingest = main_tf.split(
+            'resource "google_cloud_run_v2_job" "ingest"', 1
+        )[1].split('\nresource "', 1)[0]
+        ingest_vpc = _vpc_access_block(ingest)
+        assert "egress = var.neo4j_vpc_egress" in ingest_vpc
+        # Not ALL_TRAFFIC: that would pull every public internet call into the
+        # VPC and require a Cloud NAT, which this change does not add.
+        assert 'egress = "ALL_TRAFFIC"' not in ingest_vpc
+        assert "subnetwork = local.worker_egress_subnetwork" in ingest_vpc
+        worker_subnet = main_tf.split(
+            'resource "google_compute_subnetwork" "worker_egress"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "private_ip_google_access = true" in worker_subnet
+
+        # --- A private DNS zone on the application network must map the broker
+        # host to the PGA VIP; otherwise it resolves to a public address and the
+        # request never enters the VPC.
+        zone = main_tf.split(
+            'resource "google_dns_managed_zone" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        assert "data.google_compute_network.app[0].id" in zone
+        record = main_tf.split(
+            'resource "google_dns_record_set" "experiment_broker_app"', 1
+        )[1].split("\n}\n", 1)[0]
+        for vip in (
+            "199.36.153.8",
+            "199.36.153.9",
+            "199.36.153.10",
+            "199.36.153.11",
+        ):
+            assert vip in record
+
     def test_tier_flags_are_off_by_default(self):
         variables = (_REPO_ROOT / "infra" / "variables.tf").read_text(encoding="utf-8")
         for name in ("experiment_tier1_enabled", "experiment_tier2_enabled"):
@@ -256,11 +412,23 @@ class TestBrokerTokenRotation:
 
     def test_rotation_accepts_current_plus_previous(self):
         workflow = self._WORKFLOW.read_text(encoding="utf-8")
-        # The superseded key stays resolvable through an alias; the broker
-        # reads it. Only versions older than the previous are disabled.
-        assert "--update-aliases" in workflow
-        assert "tail -n +3" in workflow
+        # The superseded key stays resolvable through the `previous` alias; the
+        # broker reads it. Only the current and previous versions stay enabled.
+        # The alias flag is `--update-version-aliases` (not the nonexistent
+        # `--update-aliases`, which failed the first real run on 2026-12-09).
+        assert "--update-version-aliases" in workflow
+        assert "--update-aliases=" not in workflow
         assert "previous" in workflow
+        assert 'if [ "$version" = "$TARGET" ]' in workflow
+        assert 'if [ -n "$PREVIOUS" ] && [ "$version" = "$PREVIOUS" ]' in workflow
+
+    def test_rotation_reuses_a_key_an_interrupted_run_created(self):
+        workflow = self._WORKFLOW.read_text(encoding="utf-8")
+        # A re-run after a partial run (key generated, roll never happened) must
+        # finish that rotation instead of generating a third key and stranding
+        # the key the services still use.
+        assert "steps.plan.outputs.interrupted != 'true'" in workflow
+        assert "versionAliases.previous" in workflow
 
     def test_rotation_skips_when_tier_one_is_disabled(self):
         workflow = self._WORKFLOW.read_text(encoding="utf-8")

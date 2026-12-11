@@ -27,6 +27,21 @@ def _isolate_human_auth(monkeypatch):
     reset_api_config()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_store():
+    """Never let a unit test reach a real Neo4j user store.
+
+    The in-app authorisation store is a process singleton (ADR-0016). Tests
+    that need a specific store call ``set_user_store`` themselves.
+    """
+    from agentic_kg.app_users import InMemoryUserStore
+    from agentic_kg_api.authorisation import reset_user_store, set_user_store
+
+    set_user_store(InMemoryUserStore())
+    yield
+    reset_user_store()
+
+
 @pytest.fixture
 def mock_repo():
     """Create a mock Neo4jRepository."""

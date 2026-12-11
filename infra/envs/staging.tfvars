@@ -58,11 +58,28 @@ embedding_model       = "text-embedding-3-small"
 # trusted; the agents never write canonical state directly.
 agent_graph_source = "legacy"
 
-# ADR-0011: real Google sign-in for staging. IAP sits directly on the UI Cloud
-# Run service; the API becomes private and is reached only through the UI's
-# server-side proxy. Add a tester by appending one `"user:email"` entry to
-# app_allowed_members (default: djjay@vt.edu) and applying Terraform.
+# ADR-0011/ADR-0016: real Google sign-in for staging. IAP sits directly on the
+# UI Cloud Run service and authenticates every request; the APPLICATION now
+# decides who is authorised and with which role (in-app users).
+#
+# app_open_sign_in = true would grant roles/iap.httpsResourceAccessor to
+# allAuthenticatedUsers instead of the per-email list, so any Google account
+# could authenticate and ask for access. The per-email app_allowed_members list
+# is kept and still used when the flag is false, so the change is reversible.
+#
+# It is TRUE now: the in-app users exist, so this is the one-line follow-up after
+# #182 (deployment order in docs/operations/deploy-runbook.md). IAP admits any
+# authenticated Google account and the application sends an unauthorised one to
+# Request access; an admin approves it on the Users page.
+#
+# No new personal email is committed: when app_admin_bootstrap is empty the API
+# bootstraps the already-public app_allowed_members (first entry admin, the rest
+# reviewers) and Terraform always seeds the post-deploy Playwright service
+# account as a reviewer. Adding/removing a tester is an admin action on the
+# Users page, not a Terraform change. The per-email list is kept so reverting to
+# false is a one-line apply.
 app_iap_enabled     = true
+app_open_sign_in    = true
 app_allowed_members = ["user:djjay@vt.edu", "user:yovi26@vt.edu"]
 
 # Durable KGIS ledger (nightly-pipeline design P0-2). The ingest Job mounts this

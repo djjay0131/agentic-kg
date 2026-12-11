@@ -236,8 +236,16 @@ class TestCheckpointSubmission:
             headers=e2e_config.auth_headers,
         )
 
-    def test_submit_checkpoint_to_nonexistent_workflow(self, api_client: httpx.Client):
-        """Test submitting checkpoint to non-existent workflow returns 404."""
+    def test_machine_caller_is_refused_a_checkpoint_decision(
+        self, api_client: httpx.Client
+    ):
+        """A checkpoint records a human decision; this machine caller gets 403.
+
+        The e2e client authenticates with a Cloud Run ID token and no IAP
+        assertion, so the API treats it as a machine caller. ADR-0012/ADR-0016:
+        approvals are human decisions, so the route is refused with
+        ``403 human_required`` whatever the run id and whatever the role.
+        """
         response = api_client.post(
             "/api/agents/workflows/nonexistent-run/checkpoints/select_problem",
             json={
@@ -247,11 +255,13 @@ class TestCheckpointSubmission:
             },
         )
 
-        assert response.status_code == 404
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "human_required"
 
-    def test_checkpoint_decision_schema(self, api_client: httpx.Client):
-        """Test that checkpoint decision schema is validated."""
-        # Invalid decision value should be rejected
+    def test_machine_caller_is_refused_a_checkpoint_decision_before_validation(
+        self, api_client: httpx.Client
+    ):
+        """The human-only check runs before body validation or a run lookup."""
         response = api_client.post(
             "/api/agents/workflows/test-run/checkpoints/select_problem",
             json={
@@ -260,5 +270,5 @@ class TestCheckpointSubmission:
             },
         )
 
-        # Should return 404 (workflow not found) or 422 (validation error)
-        assert response.status_code in [404, 422]
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "human_required"

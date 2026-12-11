@@ -161,3 +161,38 @@ attribute.
 - The structural contract is pinned by
   `packages/core/tests/test_cloudbuild_guard.py` (no `gcloud run deploy`; every
   step guarded; `_ALLOW_TRIGGER_DEPLOY` defaults to `"false"`).
+
+## In-app users: bootstrap first, then merge, then open sign-in (ADR-0016)
+
+Authorisation moved from the Terraform IAP allowlist into the application.
+`app_open_sign_in = false` in this change, so the per-email IAP bindings stay
+exactly as they are; opening sign-in is a **separate one-line follow-up PR**
+after the users exist. The order is deliberate because the bootstrap env only
+arrives with a Terraform apply, and the owner's approval can take days.
+
+1. **Apply Terraform from the PR branch, with sign-in still closed.** The
+   orchestrator dispatches the Terraform apply from `feat/in-app-users`; the
+   owner approves. This installs the API env (`APP_ADMIN_BOOTSTRAP`,
+   `APP_BOOTSTRAP_REVIEWERS`, `AUTH_MACHINE_ROLE`) while the API still runs the
+   **master image**, which ignores the new vars. IAP still admits only
+   `app_allowed_members`, and because `app_open_sign_in = false` the plan
+   destroys **zero** per-email IAP bindings. The API service's image is in
+   Terraform `ignore_changes` (`infra/main.tf:823`,
+   `template[0].containers[0].image`), so an apply from the branch neither rolls
+   the image back nor forward.
+2. **Merge the code.** The deploy seeds the bootstrap users at startup
+   (`APP_ADMIN_BOOTSTRAP` first-entry admin, `APP_BOOTSTRAP_REVIEWERS` the rest,
+   plus the Playwright service account as a reviewer). Enforcement is live and
+   the users already exist, so no current tester is locked out. If the code is
+   deployed *before* the env apply, the API does **not** silently refuse
+   everyone: with an empty store and no bootstrap source it logs one ERROR line
+   and returns `503 authorisation_not_bootstrapped`, and `/ready` reports
+   `authorisation_bootstrapped: false`, so the Runs/health surfaces show a deploy
+   problem rather than a per-user `403`.
+3. **Follow-up PR: set `app_open_sign_in = true`, apply, owner approves.** This
+   replaces the per-email IAP bindings with `allAuthenticatedUsers`; any Google
+   account can then authenticate and the app decides authorisation. New testers
+   are added on the Users page or by approving a request.
+
+Reverting is `app_open_sign_in = false` plus an apply. Procedure:
+`docs/operations/adding-a-tester.md`.
