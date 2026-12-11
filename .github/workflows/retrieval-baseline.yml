@@ -1,0 +1,51 @@
+name: Retrieval baseline (manual)
+
+# Optional, manual-only. This runs the model-free retrieval baseline and uploads
+# its JSON report. It deliberately has no pull_request or push trigger and is
+# not a required check: it must never gate another check (spec AC-12).
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Bootstrap seed
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  retrieval-baseline:
+    name: Retrieval baseline
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the core package with the migration extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./packages/core[migration]"
+
+      - name: Run the retrieval baseline
+        run: |
+          ARTIFACTS="$(python -m agentic_kg.paths --slot 'Artifacts directory')"
+          mkdir -p "${RUNNER_TEMP}/retrieval-baseline"
+          python -m agentic_kg.evaluation.retrieval_baseline \
+            --questions packages/core/tests/extraction/fixtures/ground_truth_chain/questions.v1.yml \
+            --corpus packages/core/tests/extraction/fixtures/ground_truth_chain \
+            --importer-output "${ARTIFACTS}/ground-truth/importer-output" \
+            --seed "${{ inputs.seed }}" \
+            --out-json "${RUNNER_TEMP}/retrieval-baseline/report.json" \
+            --out-md "${RUNNER_TEMP}/retrieval-baseline/report.md"
+
+      - name: Upload the JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-baseline-json
+          path: ${{ runner.temp }}/retrieval-baseline/report.json
