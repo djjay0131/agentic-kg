@@ -1,0 +1,202 @@
+<h1 id="adding-a-tester-to-staging">Adding a tester to staging</h1>
+
+<p>Staging uses Google sign-in through Identity-Aware Proxy (IAP) on the UI Cloud
+Run service. IAP <strong>authenticates</strong> every request; the <strong>application</strong> decides
+who is authorised and with which role (ADR-0016). The API is private: the UI
+proxies every request server-side and forwards the IAP-verified identity, so
+approvals and research-gate decisions are recorded against a real Google email.
+There is no password and no shared user id.</p>
+
+<h2 id="the-normal-case-an-action-on-the-users-page">The normal case: an action on the Users page</h2>
+
+<p>An <strong>admin</strong> opens the <strong>Users</strong> page in the app and either:</p>
+
+<ol>
+  <li><strong>Adds the email directly</strong> — enter the person’s Google email and a role and
+click <em>Add user</em>; or</li>
+  <li><strong>Approves a request</strong> — the tester opens the UI, signs in with their Google
+account, and uses the <strong>Request access</strong> page. The pending request appears on
+the admin’s Users page; choose a role and click <em>Approve</em> (or <em>Deny</em>).</li>
+</ol>
+
+<p>There is no Terraform change and no owner IAM script. Removing a tester is the
+same page: <em>Disable</em> the user, or change their role. Every change appends an
+immutable audit record (who, when, what, before, after).</p>
+
+<p>Roles, enforced server-side:</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Role</th>
+      <th>Can do</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>viewer</strong></td>
+      <td>every read</td>
+    </tr>
+    <tr>
+      <td><strong>reviewer</strong></td>
+      <td>viewer + review approvals, research-gate decisions, start/retry/cancel workflows, extraction/ingest, content edits</td>
+    </tr>
+    <tr>
+      <td><strong>admin</strong></td>
+      <td>reviewer + user management</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Guard rails: an admin cannot disable or demote themselves, and the last active
+admin cannot be removed or demoted. If the user store is unreachable the API
+returns <code class="language-plaintext highlighter-rouge">503</code> rather than allowing anything.</p>
+
+<h3 id="one-time-bootstrap--migration">One-time bootstrap / migration</h3>
+
+<p>On startup the API seeds the emails in Terraform’s <code class="language-plaintext highlighter-rouge">app_admin_bootstrap</code> (admins)
+and <code class="language-plaintext highlighter-rouge">app_bootstrap_reviewers</code> (reviewers). Staging derives these from the
+already-public <code class="language-plaintext highlighter-rouge">app_allowed_members</code>: the first entry becomes admin, the rest
+reviewers. Terraform also always seeds the post-deploy Playwright service
+account (<code class="language-plaintext highlighter-rouge">agentic-kg-e2e-staging@…</code>) as an active reviewer, so the automated UI
+suite keeps working. Bootstrap is idempotent, audited with source <code class="language-plaintext highlighter-rouge">bootstrap</code>,
+and never demotes an existing admin.</p>
+
+<h2 id="first-time-owner-step-iap-needs-for-non-vt-accounts">First-time owner step IAP needs for non-VT accounts</h2>
+
+<p>IAP can authenticate any Google account, but a project whose OAuth consent screen
+is <strong>Internal</strong> (or whose app is in <strong>Testing</strong>) will refuse accounts outside its
+allowed audience. This is a <strong>one-time owner step in the Google Cloud console</strong>;
+there is deliberately <strong>no Terraform resource</strong> for it (the CI identity cannot
+create an OAuth client/brand).</p>
+
+<ol>
+  <li>Open <strong>Google Auth Platform → Audience</strong> (or the Cloud Run service →
+<strong>Security → Edit policy → Configure consent screen</strong>).</li>
+  <li>Set the <strong>User type</strong> to <strong>External</strong>.</li>
+  <li>While the app is in <strong>Testing</strong>, add the testers under <strong>Test users</strong> — a
+tester outside the organisation cannot sign in until their email is there.
+(Publishing the app removes the Test-users list but needs verification for
+sensitive scopes; the app only needs basic profile/email.)</li>
+  <li>After the Terraform apply that enables open sign-in (below), any Google
+account that completes consent may reach the app and ask for access.</li>
+</ol>
+
+<p>If the first <code class="language-plaintext highlighter-rouge">app_iap_enabled = true</code> apply stops at the UI service, the owner
+must also enable IAP once in the Cloud Run console and re-run the apply; see
+ADR-0012’s owner-bootstrap section.</p>
+
+<h2 id="deployment-order-bootstrap-first-open-sign-in-last">Deployment order (bootstrap first, open sign-in last)</h2>
+
+<p>The bootstrap env and the IAP change are deliberately split so the app never
+opens to unknown accounts before authorisation is live, and so a code deploy
+never precedes its env. <code class="language-plaintext highlighter-rouge">app_open_sign_in</code> is <strong>false in this change</strong>:
+opening sign-in is a separate one-line follow-up PR after the users exist, so
+the plan from this branch destroys zero per-email IAP bindings.</p>
+
+<ol>
+  <li><strong>Orchestrator dispatches a Terraform apply from the PR branch; owner
+approves.</strong> The API service receives the env (<code class="language-plaintext highlighter-rouge">APP_ADMIN_BOOTSTRAP</code>,
+<code class="language-plaintext highlighter-rouge">APP_BOOTSTRAP_REVIEWERS</code>, <code class="language-plaintext highlighter-rouge">AUTH_MACHINE_ROLE</code>) while it still runs the
+<strong>master image</strong> (which ignores the new vars). IAP still admits only
+<code class="language-plaintext highlighter-rouge">app_allowed_members</code>. The API service’s image is in Terraform
+<code class="language-plaintext highlighter-rouge">ignore_changes</code> (<code class="language-plaintext highlighter-rouge">infra/main.tf:823</code>, <code class="language-plaintext highlighter-rouge">template[0].containers[0].image</code>), so
+this apply does not roll the image back or forward.</li>
+  <li><strong>Merge the code.</strong> The deploy seeds the users at startup (first bootstrap
+admin, the rest reviewers, plus the Playwright e2e service account), so
+current testers are not locked out. If the code does deploy before the env
+apply, the API does not silently refuse everyone: with an empty store and no
+bootstrap source it logs one ERROR line and returns
+<code class="language-plaintext highlighter-rouge">503 authorisation_not_bootstrapped</code>, and <code class="language-plaintext highlighter-rouge">/ready</code> reports
+<code class="language-plaintext highlighter-rouge">authorisation_bootstrapped: false</code> — a deploy problem, not a per-user
+<code class="language-plaintext highlighter-rouge">403</code>. (A deployment that already carries an authorisation source seeds from
+<code class="language-plaintext highlighter-rouge">APP_ALLOWED_MEMBERS</code> if present.)</li>
+  <li><strong>Follow-up PR: set <code class="language-plaintext highlighter-rouge">app_open_sign_in = true</code>, apply, owner approves.</strong> This
+replaces the per-email IAP bindings with <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code>. IAP now
+lets any authenticated Google account reach the UI; the app’s user store
+decides what they may do. New testers arrive via the Users page or an
+approved request.</li>
+</ol>
+
+<p>To revert, set <code class="language-plaintext highlighter-rouge">app_open_sign_in = false</code> and apply: the per-email
+<code class="language-plaintext highlighter-rouge">app_allowed_members</code> bindings replace <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code> again.</p>
+
+<p>Google’s IAP documentation defines <code class="language-plaintext highlighter-rouge">allAuthenticatedUsers</code> as “anyone who is
+authenticated with a Google account or a service account”:
+<a href="https://cloud.google.com/iap/docs/managing-access#public_access">https://cloud.google.com/iap/docs/managing-access#public_access</a>.</p>
+
+<h2 id="machine-callers-for-operators-not-testers">Machine callers (for operators, not testers)</h2>
+
+<p>The API is private (<code class="language-plaintext highlighter-rouge">allUsers</code> removed) when <code class="language-plaintext highlighter-rouge">app_iap_enabled = true</code>. Automated
+callers authenticate with a Google ID token whose audience is the API URL:</p>
+
+<div class="language-bash highlighter-rouge"><div class="highlight"><pre class="highlight"><code><span class="nv">API_URL</span><span class="o">=</span><span class="s2">"</span><span class="si">$(</span>gcloud run services describe agentic-kg-api-staging <span class="se">\</span>
+  <span class="nt">--region</span><span class="o">=</span>us-central1 <span class="nt">--format</span><span class="o">=</span><span class="s1">'value(status.url)'</span><span class="si">)</span><span class="s2">"</span>
+<span class="nv">TOKEN</span><span class="o">=</span><span class="s2">"</span><span class="si">$(</span>gcloud auth print-identity-token <span class="nt">--audiences</span><span class="o">=</span><span class="s2">"</span><span class="nv">$API_URL</span><span class="s2">"</span><span class="si">)</span><span class="s2">"</span>
+curl <span class="nt">-fsS</span> <span class="nt">-H</span> <span class="s2">"Authorization: Bearer </span><span class="nv">$TOKEN</span><span class="s2">"</span> <span class="s2">"</span><span class="nv">$API_URL</span><span class="s2">/health"</span>
+</code></pre></div></div>
+
+<ul>
+  <li>The UI uses its runtime service account’s metadata token.</li>
+  <li><code class="language-plaintext highlighter-rouge">check_api_key</code> does the same from inside GCP.</li>
+  <li>CI smoke/E2E mints the token with <code class="language-plaintext highlighter-rouge">token_format: id_token</code> and passes it as
+<code class="language-plaintext highlighter-rouge">STAGING_ID_TOKEN</code>.</li>
+  <li>A machine caller (no IAP assertion, a Cloud Run ID token) is a <code class="language-plaintext highlighter-rouge">viewer</code> by
+default. It may use only the explicit <code class="language-plaintext highlighter-rouge">MACHINE_ALLOWED_ROUTES</code> set
+(<code class="language-plaintext highlighter-rouge">POST /api/search</code>, <code class="language-plaintext highlighter-rouge">POST /api/agents/workflows</code>,
+<code class="language-plaintext highlighter-rouge">DELETE /api/agents/workflows/{run_id}</code>). Every human-decision route —
+review, research gates, workflow checkpoint decisions and retries, all of
+<code class="language-plaintext highlighter-rouge">/api/admin/**</code>, access-request approve/deny — returns <code class="language-plaintext highlighter-rouge">403 human_required</code>
+to it whatever its role. It can never approve anything.</li>
+  <li><code class="language-plaintext highlighter-rouge">GET /api/auth/check</code> still requires <code class="language-plaintext highlighter-rouge">X-API-Key</code> (ADR-0007), independent of
+the human identity.</li>
+</ul>
+
+<h2 id="troubleshooting">Troubleshooting</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Symptom</th>
+      <th>Likely cause</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">403</code> from the UI <code class="language-plaintext highlighter-rouge">run.app</code> URL</td>
+      <td>IAP refused the account: the OAuth audience is Internal, or (while Testing) the email is not under <strong>Test users</strong>. This is the owner step above, not the app.</td>
+    </tr>
+    <tr>
+      <td>Page shows <strong>Request access</strong></td>
+      <td>The Google account authenticated but has no active <code class="language-plaintext highlighter-rouge">AppUser</code>. An admin approves the request on the Users page (or adds the email).</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">403 not_authorised</code> from the API</td>
+      <td>The same: the verified IAP email is not an active user. The body has <code class="language-plaintext highlighter-rouge">detail.code = "not_authorised"</code>.</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">403 forbidden</code> from the API</td>
+      <td>The user exists but their role cannot perform the action (e.g. a viewer starting a workflow). Change the role on the Users page.</td>
+    </tr>
+    <tr>
+      <td>Sidebar shows “Not signed in” / <code class="language-plaintext highlighter-rouge">401 IAP authentication required</code></td>
+      <td>The UI proxy never received an IAP assertion, or the second hop dropped it. Search the UI logs for <code class="language-plaintext highlighter-rouge">[iap-proxy]</code> (header <strong>names</strong>, never values) and the API logs for a missing assertion. The proxy forwards the assertion under both <code class="language-plaintext highlighter-rouge">x-goog-iap-jwt-assertion</code> and <code class="language-plaintext highlighter-rouge">x-iap-jwt-assertion</code>.</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">401 invalid IAP assertion</code></td>
+      <td>The forwarded assertion’s audience does not match <code class="language-plaintext highlighter-rouge">IAP_AUDIENCE</code> on the API. The API logs the reason plus the token’s <code class="language-plaintext highlighter-rouge">aud</code>/<code class="language-plaintext highlighter-rouge">iss</code> (never the token). Correct the UI service name/region, or set <code class="language-plaintext highlighter-rouge">IAP_AUDIENCE_ALIASES</code>.</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">503 user store unavailable</code></td>
+      <td>Neo4j is unreachable; authorisation fails closed. Check <code class="language-plaintext highlighter-rouge">/ready</code>.</td>
+    </tr>
+    <tr>
+      <td><code class="language-plaintext highlighter-rouge">503 authorisation_not_bootstrapped</code></td>
+      <td>Code deployed before the bootstrap env apply: the store is empty and no source is configured. Apply the Terraform env from the branch (step 1), then merge. <code class="language-plaintext highlighter-rouge">/ready</code> reports <code class="language-plaintext highlighter-rouge">authorisation_bootstrapped: false</code>.</td>
+    </tr>
+    <tr>
+      <td>Rollout fails for the API health probe</td>
+      <td>A rotation workflow ran before the API was redeployed with the IAM binding; re-run it.</td>
+    </tr>
+  </tbody>
+</table>
