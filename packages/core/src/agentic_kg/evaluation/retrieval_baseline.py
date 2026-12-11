@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import math
 import random
@@ -693,9 +694,6 @@ def build_graph_arm(
 
     try:
         from agentic_kg.migration.config import MigrationConfig
-        from agentic_kg.migration.evaluation.adapter import build_surface_index
-        from agentic_kg.migration.evaluation.arms import BuiltArm, build_new_arm
-        from agentic_kg.migration.evaluation.corpus import PAPER_DOIS, ArmEntity, ArmPaper
         from agentic_kg.migration.ingestion import (
             ShadowStores,
             importer_replay_client,
@@ -703,6 +701,22 @@ def build_graph_arm(
         )
         from agentic_kg.migration.ingestion.arm_export import as_arm_payload, to_arm_papers
         from agentic_kg.migration.ingestion.corpus import SLUG_TO_IMPORTER_FILE, CorpusPaper
+
+        # The evaluation stack imports ``kg_eval`` unguarded, and the guard in
+        # ``tests/migration/test_evaluation_suite_runs.py`` forbids a *static*
+        # import of it from the default path. A runtime import is the documented
+        # escape hatch (the same one ``migration/imports.py`` uses), so a
+        # no-extras install can import this module and still get an honest null
+        # from arm B instead of a broken package.
+        adapter = importlib.import_module("agentic_kg.migration.evaluation.adapter")
+        arms = importlib.import_module("agentic_kg.migration.evaluation.arms")
+        corpus_module = importlib.import_module("agentic_kg.migration.evaluation.corpus")
+        PAPER_DOIS = corpus_module.PAPER_DOIS
+        ArmEntity = corpus_module.ArmEntity
+        ArmPaper = corpus_module.ArmPaper
+        build_surface_index = adapter.build_surface_index
+        build_new_arm = arms.build_new_arm
+        BuiltArm = arms.BuiltArm
     except ImportError as exc:  # pragma: no cover - depends on the install
         return ArmResult(
             name="B",
@@ -1435,6 +1449,13 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         else "# Retrieval baseline"
     )
     lines: list[str] = [
+        "---",
+        "title: Retrieval baseline",
+        "nav_exclude: true",
+        f"design_note: {json.dumps(report['design_note'], ensure_ascii=False)}",
+        f"feature_spec: {json.dumps(report['feature_spec'], ensure_ascii=False)}",
+        "---",
+        "",
         heading,
         "",
         f"Projection of the design note **{report['design_note']}**.",
