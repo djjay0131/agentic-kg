@@ -1,3 +1,10 @@
+---
+title: Retrieval baseline
+nav_exclude: true
+design_note: "agentic-kg — Patterns from an external research-desk workflow: decisions and plan (2026-12-07)"
+feature_spec: "Retrieval baseline (retrieval-baseline)"
+---
+
 # Retrieval baseline — provisional
 
 Projection of the design note **agentic-kg — Patterns from an external research-desk workflow: decisions and plan (2026-12-07)**.
@@ -6,7 +13,7 @@ Derived view in the Artifacts directory (evaluation section). The JSON report is
 
 > **Provisional.** The question set's status is `draft`, so every number below is provisional until the owner approves and freezes it (D-8.2).
 
-- Commit: `e1918f702674f97f801ed548617a3b49d357311a`
+- Commit: `11ebf1ca21278d542bb791fcd872618ca95ab501`
 - Question set: version `1`, status `draft`
 - Question-set SHA-256: `56629cf3f5037daffb01ed2e6e0ba96bb9f370460b8f64c630838c1f08b20afc`
 - Questions: 30 total, 27 answerable, 3 unanswerable
