@@ -20,6 +20,12 @@ Every spec that has reached SPECIFIED or beyond. Newest first within each theme.
 |---|---------|--------|-----------|
 | T79 | [In-app user management](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/in-app-users.md) | IMPLEMENTED | IAP authenticates; the app authorises (viewer/reviewer/admin), records an append-only audit trail, and lets an admin add/remove testers or approve access requests. Replaces the Terraform allowlist (ADR-0016). |
 
+### Research-workflow patterns (2026-12-07 design note)
+
+| # | Feature | Status | One-liner |
+|---|---------|--------|-----------|
+| RB-1 | [Retrieval baseline](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/retrieval-baseline.md) | IMPLEMENTED | Item 8 of the research-workflow patterns note (§5.1). Model-free retrieval comparison — BM25 full text vs the deterministic ledger arm vs their RRF fusion — over the draft 30-question set, with passage/paper Recall@5/10, MRR, nDCG@10, per-kind splits and seeded paired intervals. Closes part of D-3 / V-2; records the D-8.7 reading. |
+
 ### Entity expansion arc — E-1..E-8 + orchestration
 
 | # | Feature | Status | One-liner |
@@ -108,7 +114,7 @@ All from [`docs/ground-truth/segmenter-findings.md`](https://github.com/djjay013
 |---|---------|--------|-------|
 | D-1b | GCS ingestion research log | Needs Spec | Per-paper markdown progress files to GCS; durable provenance surviving crashes. Follow-on to D-1a. |
 | D-2 | Extraction reliability metrics | Needs Spec | F1 vs. inter-annotator agreement — success criterion from productContext. |
-| D-3 | Retrieval quality benchmarks | Needs Spec | MRR / nDCG vs. keyword + citation baselines. |
+| D-3 | Retrieval quality benchmarks | **Partially IMPLEMENTED** (RB-1) | MRR / nDCG vs. keyword + citation baselines. RB-1 ships the model-free retrieval baseline over the draft question set; answer-level and citation-baseline comparisons remain. |
 | D-4 | Agent decision accuracy validation | Needs Spec | EvaluatorAgent >90% human agreement; consensus workflow >85%. |
 | S-3 | Sprint 10 integration tests (golden dataset) | Partial Spec | Golden dataset benchmarks against live Neo4j not yet run. |
 | SM-10 | [DOI/identifier-targeted ingestion](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/doi-targeted-ingestion.md) | **IMPLEMENTED** (PR #50) | `agentic-kg ingest` was query-only; couldn't hit an exact curated set by DOI. Added `--dois`/`--dois-file` (mutually exclusive with `--query`) resolving via the S2/OpenAlex by-DOI path through the normal ingest loop; `CITES` among the set populates; unresolvable DOIs reported (`unresolved:<doi>`). Unblocked the CS-KG ground-truth run (8/8 resolved vs 2/8 by title search). Surfaced 2026-07-27 during the first staging validation. |
@@ -180,7 +186,7 @@ Require spec of *how* to measure.
 | # | Criterion | Source | Status |
 |---|-----------|--------|--------|
 | V-1 | Extraction F1 within 10% of inter-annotator agreement | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | Not measured |
-| V-2 | MRR/nDCG improvement over keyword + citation baselines | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | Not measured |
+| V-2 | MRR/nDCG improvement over keyword + citation baselines | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | **Measured in part** — RB-1 reports the baseline numbers (provisional); the fused arm does not beat full text on this draft set. Citation baselines remain. |
 | V-3 | Faster time to actionable continuation | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | Not measured |
 | V-4 | Higher user-reported confidence vs. opaque AI | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | Not measured |
 | V-5 | Active use by research teams | [productContext](https://github.com/djjay0131/agentic-kg/blob/master/llm/memory_bank/productContext.md) | Not achieved |
