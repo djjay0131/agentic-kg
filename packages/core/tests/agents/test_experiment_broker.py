@@ -144,6 +144,27 @@ class TestBrokerAuth:
                 caller=CALLER,
             )
         assert exc.value.code == "model_not_priced"
+        assert service.provider.calls == []
+
+    def test_unknown_model_is_rejected_by_the_default_price_table(self):
+        provider = FakeProvider(input_tokens=1, output_tokens=1)
+        service = BrokerService(
+            secret=SECRET,
+            provider=provider,
+            ledger=InMemoryLedger(),
+            caller_allowlist={CALLER},
+            clock=lambda: 1_000.0,
+        )
+        token = _token(models=["not-in-the-price-table"])
+        with pytest.raises(BrokerModelNotAllowed) as exc:
+            service.chat(
+                token,
+                model="not-in-the-price-table",
+                messages=[{"role": "user", "content": "hi"}],
+                caller=CALLER,
+            )
+        assert exc.value.code == "model_not_priced"
+        assert provider.calls == []
 
 
 class TestCaps:
@@ -562,6 +583,129 @@ class TestOpenAIProviderRequestShape:
         # Reasoning tokens are reported inside completion_tokens, so they are
         # charged as output tokens.
         assert result.output_tokens == 25
+
+    def test_reasoning_response_with_null_content_and_details(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": None}, "finish_reason": "stop"}
+                    ],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 40,
+                        "completion_tokens_details": {"reasoning_tokens": 35},
+                    },
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            result = provider.chat(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                temperature=0.0,
+                timeout=5.0,
+            )
+
+        assert result.content == ""
+        assert result.input_tokens == 5
+        # Reasoning tokens are inside completion_tokens, so the total is charged.
+        assert result.output_tokens == 40
+
+    def test_reasoning_usage_without_completion_total_charges_details(
+        self, monkeypatch
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens_details": {"reasoning_tokens": 12},
+                    },
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            result = provider.chat(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                temperature=0.0,
+                timeout=5.0,
+            )
+
+        assert result.output_tokens == 12
+
+    def test_list_content_parts_are_flattened(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "o"},
+                                    {"type": "output_text", "text": "k"},
+                                ]
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            result = provider.chat(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                temperature=0.0,
+                timeout=5.0,
+            )
+
+        assert result.content == "ok"
+
+    def test_invalid_reasoning_effort_is_a_provider_error(self, monkeypatch):
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json={})
+
+        monkeypatch.setenv("LLM_REASONING_EFFORT", "extreme")
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            with pytest.raises(BrokerProviderError) as exc:
+                provider.chat(
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=16,
+                    temperature=0.0,
+                    timeout=5.0,
+                )
+
+        assert exc.value.code == "provider_config_error"
+        assert "reasoning effort" in str(exc.value)
+        assert calls == []
 
     def test_non_reasoning_effort_keeps_temperature(self, monkeypatch):
         captured: dict[str, object] = {}

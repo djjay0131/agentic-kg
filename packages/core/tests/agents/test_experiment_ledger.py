@@ -9,6 +9,8 @@ transaction, and the Python cap predicate agrees with the broker's.
 
 from __future__ import annotations
 
+import re
+
 from agentic_kg.agents.experiment_broker import (
     BrokerCaps,
     Reservation,
@@ -57,6 +59,18 @@ def test_settle_reconciles_the_reservation():
     assert "l.over_cap" in _SETTLE
     assert "reserved_requests" in _RELEASE
     assert "LIMIT 1" in _GET
+
+
+def test_settle_and_release_do_not_use_two_argument_cypher_max():
+    # Neo4j's max() is an aggregating function taking one argument. A scalar
+    # max(0, x) is a runtime Cypher error: the release path swallowed it, and
+    # settle (reached only once a provider call succeeded) surfaced it as a
+    # bare 500 on the broker chat route.
+    for name, query in (("_SETTLE", _SETTLE), ("_RELEASE", _RELEASE)):
+        assert not re.search(r"\bmax\s*\([^)]*,", query), (
+            f"{name} calls max() with more than one argument"
+        )
+        assert "CASE WHEN" in query
 
 
 def test_ledger_label_is_app_namespace():

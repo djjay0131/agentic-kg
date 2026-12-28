@@ -1,11 +1,33 @@
 # Active Context
 
-Last updated: 2026-12-10
+Last updated: 2026-12-28
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
+
+## Broker 500 after #187: settle Cypher + legible errors (2026-12-28, T85)
+
+`fix/broker-chat-500` fixes the staging Tier 1 chat probe 500 (`Internal Server
+Error`) that appeared once #187 made the provider call succeed.
+
+- **Cause.** `Neo4jLedger._SETTLE` (and `_RELEASE`) used `max(0, expr)` in
+  Cypher; Neo4j's `max()` is a single-argument aggregate, so `settle` raised an
+  unhandled Cypher error on the first successful chat. `_release` swallowed the
+  same error as a warning, so the earlier provider 400 only showed as a 502.
+  Both queries now clamp with `CASE WHEN ... > 0 THEN ... ELSE ... END`; the
+  ledger integration test is run by the integration-tests workflow.
+- **Legible 500.** Broker chat/embed/usage routes catch unexpected exceptions,
+  `logger.exception` them, and return JSON
+  `{"detail": "broker_internal_error: <Type>: <message, <=300 chars, secrets redacted>"}`.
+- **Reasoning response hardening.** `message.content` may be `None`, a list of
+  parts, or a string; usage may carry `completion_tokens_details.reasoning_tokens`
+  without `completion_tokens`. Parsing handles all; an invalid
+  `LLM_REASONING_EFFORT` is a `BrokerProviderError`, not a raw `ValueError`.
+- **Terraform + diagnose.** `local.llm_env` is injected into the broker service
+  too (needs one apply), and `gcp-diagnose` prints the broker's last 50
+  ERROR/WARNING entries from 24 h (timestamp/severity/message/exception only).
 
 ## Broker chat request for reasoning models + probe budget (2026-12-28, T84)
 

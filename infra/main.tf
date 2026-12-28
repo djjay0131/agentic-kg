@@ -1848,6 +1848,16 @@ resource "google_cloud_run_v2_service" "experiment_broker" {
         }
       }
 
+      # The broker calls resolve_reasoning_effort() on every chat, so it must
+      # read the same LLM configuration surface as the API and every Job.
+      dynamic "env" {
+        for_each = local.llm_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
       env {
         name = "NEO4J_URI"
         value_source {

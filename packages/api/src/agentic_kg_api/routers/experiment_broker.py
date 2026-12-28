@@ -221,6 +221,34 @@ def _raise(exc: BrokerError) -> None:
     raise HTTPException(status_code=status, detail=f"{exc.code}: {exc}") from exc
 
 
+_INTERNAL_ERROR_DETAIL_LIMIT = 300
+_SECRET_ENV_NAMES = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "EXPERIMENT_BROKER_TOKEN_SECRET",
+    "EXPERIMENT_BROKER_TOKEN_SECRET_PREVIOUS",
+)
+
+
+def _redact_secrets(text: str) -> str:
+    for name in _SECRET_ENV_NAMES:
+        secret = os.getenv(name, "").strip()
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _internal_error_detail(exc: BaseException) -> str:
+    """A short, secret-redacted detail for an unexpected broker exception."""
+    message = " ".join(str(exc).split())
+    message = _redact_secrets(message)
+    prefix = f"broker_internal_error: {type(exc).__name__}"
+    detail = f"{prefix}: {message}" if message else prefix
+    if len(detail) > _INTERNAL_ERROR_DETAIL_LIMIT:
+        detail = detail[: _INTERNAL_ERROR_DETAIL_LIMIT - 3].rstrip() + "..."
+    return detail
+
+
 @router.post("/chat")
 def broker_chat(
     body: BrokerChatRequest,
@@ -244,7 +272,11 @@ def broker_chat(
         _raise(exc)
     except BrokerError as exc:
         _raise(exc)
-    raise HTTPException(status_code=500, detail="broker call failed")
+    except Exception as exc:  # noqa: BLE001 - never answer a bare 500
+        logger.exception("broker chat failed with an unexpected error")
+        raise HTTPException(
+            status_code=500, detail=_internal_error_detail(exc)
+        ) from exc
 
 
 @router.post("/embed")
@@ -263,7 +295,11 @@ def broker_embed(
         )
     except BrokerError as exc:
         _raise(exc)
-    raise HTTPException(status_code=500, detail="broker call failed")
+    except Exception as exc:  # noqa: BLE001 - never answer a bare 500
+        logger.exception("broker embed failed with an unexpected error")
+        raise HTTPException(
+            status_code=500, detail=_internal_error_detail(exc)
+        ) from exc
 
 
 @router.get("/usage/{run_id}")
@@ -280,6 +316,11 @@ def broker_usage(
         usage = service.usage(token, caller=caller)
     except BrokerError as exc:
         _raise(exc)
+    except Exception as exc:  # noqa: BLE001 - never answer a bare 500
+        logger.exception("broker usage failed with an unexpected error")
+        raise HTTPException(
+            status_code=500, detail=_internal_error_detail(exc)
+        ) from exc
     if usage.get("run_id") != run_id:
         raise HTTPException(
             status_code=404, detail="run token does not name this run"

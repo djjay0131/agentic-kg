@@ -694,6 +694,44 @@ def _provider_http_error(
     return BrokerProviderError(message, code="provider_http_error")
 
 
+def _as_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _content_text(content: Any) -> str:
+    """Flatten a chat message's ``content`` into plain text.
+
+    Reasoning models may return ``None`` for content, a string, or a list of
+    content parts (``{"type": "text", "text": "..."}``). None of these may
+    crash the broker's response parsing.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Mapping):
+        text = content.get("text")
+        return str(text) if text is not None else ""
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                text = part.get("text")
+                if text is None and isinstance(part.get("content"), str):
+                    text = part.get("content")
+                if text is not None:
+                    parts.append(str(text))
+            elif part is not None:
+                parts.append(str(part))
+        return "".join(parts)
+    return str(content)
+
+
 @dataclass
 class ProviderResult:
     content: str
@@ -842,7 +880,13 @@ class OpenAICompatibleProvider:
         timeout: float,
     ) -> ProviderResult:
         key = self._key()
-        effort = resolve_reasoning_effort()
+        try:
+            effort = resolve_reasoning_effort()
+        except ValueError as exc:
+            raise BrokerProviderError(
+                f"invalid reasoning effort configuration: {exc}",
+                code="provider_config_error",
+            ) from exc
         payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
@@ -863,15 +907,27 @@ class OpenAICompatibleProvider:
                 "provider chat failed", response, secrets=[key]
             )
         body = response.json()
-        choices = body.get("choices") or []
+        if not isinstance(body, Mapping):
+            body = {}
+        choices = body.get("choices")
         content = ""
-        if choices:
-            content = str((choices[0].get("message") or {}).get("content") or "")
-        usage = body.get("usage") or {}
+        if isinstance(choices, (list, tuple)) and choices:
+            first = choices[0]
+            message = first.get("message") if isinstance(first, Mapping) else None
+            if isinstance(message, Mapping):
+                content = _content_text(message.get("content"))
+        usage = body.get("usage")
+        if not isinstance(usage, Mapping):
+            usage = {}
+        output_tokens = _as_int(usage.get("completion_tokens"))
+        if not output_tokens:
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, Mapping):
+                output_tokens = _as_int(details.get("reasoning_tokens"))
         return ProviderResult(
             content=content,
-            input_tokens=int(usage.get("prompt_tokens") or 0),
-            output_tokens=int(usage.get("completion_tokens") or 0),
+            input_tokens=_as_int(usage.get("prompt_tokens")),
+            output_tokens=output_tokens,
         )
 
     def embed(
@@ -893,13 +949,20 @@ class OpenAICompatibleProvider:
                 "provider embeddings failed", response, secrets=[key]
             )
         body = response.json()
-        embeddings = [
-            list(item.get("embedding") or []) for item in body.get("data") or []
-        ]
-        usage = body.get("usage") or {}
+        if not isinstance(body, Mapping):
+            body = {}
+        data = body.get("data")
+        embeddings: list[list[float]] = []
+        if isinstance(data, (list, tuple)):
+            for item in data:
+                if isinstance(item, Mapping):
+                    embeddings.append(list(item.get("embedding") or []))
+        usage = body.get("usage")
+        if not isinstance(usage, Mapping):
+            usage = {}
         return ProviderEmbedding(
             embeddings=embeddings,
-            input_tokens=int(usage.get("prompt_tokens") or 0),
+            input_tokens=_as_int(usage.get("prompt_tokens")),
         )
 
 
@@ -971,16 +1034,21 @@ class AnthropicProvider:
                 "provider chat failed", response, secrets=[self.api_key]
             )
         body = response.json()
+        if not isinstance(body, Mapping):
+            body = {}
+        blocks = body.get("content")
         content = "".join(
             str(block.get("text") or "")
-            for block in body.get("content") or []
-            if isinstance(block, dict)
+            for block in (blocks if isinstance(blocks, (list, tuple)) else [])
+            if isinstance(block, Mapping)
         )
-        usage = body.get("usage") or {}
+        usage = body.get("usage")
+        if not isinstance(usage, Mapping):
+            usage = {}
         return ProviderResult(
             content=content,
-            input_tokens=int(usage.get("input_tokens") or 0),
-            output_tokens=int(usage.get("output_tokens") or 0),
+            input_tokens=_as_int(usage.get("input_tokens")),
+            output_tokens=_as_int(usage.get("output_tokens")),
         )
 
     def embed(
