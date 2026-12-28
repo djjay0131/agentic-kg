@@ -117,6 +117,56 @@ jobs:
           gcloud storage buckets get-iam-policy "gs://${BUCKET}" --project="$PROJECT_ID" \
             --format=json | PREFIX="$PREFIX" python3 -c 'import json,os,sys; p=json.load(sys.stdin); pre=os.environ["PREFIX"].strip("/")+"/"; rows=[(b.get("role"),b.get("members"),(b.get("condition") or {}).get("title"),(b.get("condition") or {}).get("expression","")) for b in p.get("bindings",[]) if "objects/" in ((b.get("condition") or {}).get("expression","")) and pre in ((b.get("condition") or {}).get("expression",""))]; [print("role:",r,"members:",m,"condition:",t,"|",e) for r,m,t,e in rows] or print("no prefix-scoped bindings for",pre)'
 
+      # ---- Experiment broker diagnostics (read-only) ----------------------
+      # The broker is a separate internal-only Cloud Run service. Its logs are
+      # the only place an unhandled 500's traceback appears; the deploy probe
+      # only sees the response body. Prints timestamp, severity and message /
+      # exception fields only: never request headers or env values.
+      - name: "Experiment broker: recent ERROR and WARNING logs (last 24h)"
+        run: |
+          BROKER="agentic-kg-broker-staging"
+          if ! gcloud run services describe "$BROKER" \
+              --region="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1; then
+            echo "broker service ${BROKER} is not deployed (Tier 1 disabled); skipping"
+            exit 0
+          fi
+          echo "== ${BROKER} recent ERROR / WARNING logs (last 24h, up to 50) =="
+          if ! LOGS="$(gcloud logging read \
+              "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${BROKER}\" AND (severity=ERROR OR severity=WARNING)" \
+              --project="$PROJECT_ID" --freshness=24h --limit=50 --order=desc \
+              --format=json 2>&1)"; then
+            echo "could not read broker logs (the CI service account may lack roles/logging.viewer):"
+            echo "$LOGS"
+            exit 0
+          fi
+          printf '%s' "$LOGS" | python3 -c '
+          import json, sys
+          try:
+              entries = json.load(sys.stdin)
+          except Exception as exc:
+              print(f"(could not parse log entries: {type(exc).__name__})")
+              raise SystemExit(0)
+          if not entries:
+              print("(no ERROR/WARNING entries for the broker in the last 24h)")
+          for entry in entries:
+              payload = entry.get("jsonPayload") or {}
+              if not isinstance(payload, dict):
+                  payload = {}
+              timestamp = entry.get("timestamp", "")
+              severity = entry.get("severity", "")
+              message = entry.get("textPayload") or payload.get("message") or ""
+              exception = (
+                  payload.get("exc_info")
+                  or payload.get("exception")
+                  or payload.get("stack_trace")
+                  or ""
+              )
+              line = f"{timestamp} {severity} {message}"
+              if exception:
+                  line = f"{line}\n{exception}"
+              print(line.rstrip())
+          '
+
       - name: "Experiment sandbox: ingest Job definition summary"
         run: |
           for JOB in agentic-kg-ingest-staging agentic-kg-llm-check-staging; do
