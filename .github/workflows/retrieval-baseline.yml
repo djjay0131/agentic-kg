@@ -10,6 +10,11 @@ on:
         description: Bootstrap seed
         required: false
         default: "0"
+      use_recording:
+        description: Use the committed live extraction recording for arm B
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,12 +39,23 @@ jobs:
 
       - name: Run the retrieval baseline
         run: |
+          set -euo pipefail
           ARTIFACTS="$(python -m agentic_kg.paths --slot 'Artifacts directory')"
           mkdir -p "${RUNNER_TEMP}/retrieval-baseline"
+          EXTRA_ARGS=()
+          if [ "${{ inputs.use_recording }}" = "true" ]; then
+            RECORDING="${ARTIFACTS}/ground-truth/extraction-recording.json"
+            if [ ! -f "${RECORDING}" ]; then
+              echo "::error::use_recording requested but ${RECORDING} is not committed"
+              exit 1
+            fi
+            EXTRA_ARGS+=(--graph-recording "${RECORDING}")
+          fi
           python -m agentic_kg.evaluation.retrieval_baseline \
             --questions packages/core/tests/extraction/fixtures/ground_truth_chain/questions.v1.yml \
             --corpus packages/core/tests/extraction/fixtures/ground_truth_chain \
             --importer-output "${ARTIFACTS}/ground-truth/importer-output" \
+            "${EXTRA_ARGS[@]}" \
             --seed "${{ inputs.seed }}" \
             --out-json "${RUNNER_TEMP}/retrieval-baseline/report.json" \
             --out-md "${RUNNER_TEMP}/retrieval-baseline/report.md"

@@ -7,6 +7,33 @@ Last updated: 2026-12-28
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Live-extraction recording: estimate/record workflow + baseline replay (2026-12-28, T87)
+
+`feat/live-extraction-recording` adds the authorized recording path for the
+retrieval baseline's graph arm without committing a recording yet.
+
+- **Shared prompt enumeration.** `migration/ingestion/replay.py` exposes
+  `iter_requests`; the legacy replay, the estimate and the live recording all
+  send the same (paper, chunk, extractor) prompts in the same order.
+- **Offline estimate.** `python -m agentic_kg.migration.ingestion.recording
+  --estimate-only` prints calls, input tokens, max output tokens and the
+  worst-case USD estimate from the reviewed price table (`config/`); it
+  constructs no provider client. The committed corpus estimates 130 calls,
+  279,563 input tokens, 130×16,384 max output tokens, $21.858326 worst case.
+- **Manual workflow.** `.github/workflows/record-extraction.yml`
+  (`workflow_dispatch`: `mode` estimate|record, `max_usd` default 10) fetches
+  the provider key through the existing `gh-ci-vendor-keys-staging` WIF path
+  (step-scoped, masked), refuses above the estimate cap, meters spend with
+  provider usage, stops at `max_usd`, saves via `save_recording`, and uploads
+  the fixture plus a run summary. It never pushes or opens a PR.
+- **Replay wiring.** The fixture path resolves through `agentic_kg.paths`;
+  `retrieval_baseline --graph-recording` uses `replay_client_from_file` with
+  importer replay as fallback, and `ReplayMiss` remains a hard error.
+  `retrieval-baseline.yml` gains an optional `use_recording` input.
+- **Tests.** Offline estimate snapshot; fake-recording baseline/replay;
+  `ReplayMiss` on an unrecorded prompt; budget refusal/stop; fixture contains
+  only request-key → response mappings.
+
 ## Broker 500 after #187: settle Cypher + legible errors (2026-12-28, T85)
 
 `fix/broker-chat-500` fixes the staging Tier 1 chat probe 500 (`Internal Server

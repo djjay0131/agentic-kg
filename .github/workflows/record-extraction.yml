@@ -1,0 +1,139 @@
+name: Record live extraction (manual)
+
+# Manual-only. Estimates (default) or records one live-model extraction over the
+# eight committed ground-truth papers so the retrieval baseline's graph arm can
+# replay a real recording instead of the legacy-importer fixture.
+#
+# The provider key is never printed or committed: it is fetched in CI by the
+# existing vendor-key reader identity (ADR-0007, same path as smoke-ingest.yml)
+# and scoped to the record step only. This workflow never pushes or opens a PR;
+# the artifact is downloaded and committed by a follow-up change.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'estimate (offline, no key) or record (calls the provider)'
+        required: true
+        default: 'estimate'
+        type: choice
+        options:
+          - estimate
+          - record
+      max_usd:
+        description: 'Maximum USD to spend in record mode'
+        required: false
+        default: '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: record-extraction
+  cancel-in-progress: false
+
+env:
+  # Match the staging LLM surface (infra/envs/staging.tfvars); llm_config owns
+  # the defaults, these just make the recording's model/effort explicit.
+  LLM_MODEL: gpt-6.2-sol
+  LLM_REASONING_EFFORT: medium
+
+jobs:
+  record-extraction:
+    name: Extraction ${{ inputs.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # id-token: write is job-scoped for WIF (test_workflow_security.py keeps the
+    # workflow-level block at contents: read).
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the core package with the migration extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./packages/core[migration]"
+
+      - name: Estimate extraction cost
+        if: inputs.mode == 'estimate'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/record-extraction"
+          python -m agentic_kg.migration.ingestion.recording \
+            --estimate-only \
+            --summary-out "${RUNNER_TEMP}/record-extraction/estimate.json" \
+            | tee "${RUNNER_TEMP}/record-extraction/estimate.stdout.json"
+          {
+            echo "## Extraction estimate (offline, no provider call)"
+            echo '```json'
+            cat "${RUNNER_TEMP}/record-extraction/estimate.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Authenticate as the CI vendor-key reader
+        if: inputs.mode == 'record'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: gh-ci-vendor-keys-staging@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Fetch provider key (masked, step output only)
+        id: vendor
+        if: inputs.mode == 'record'
+        uses: google-github-actions/get-secretmanager-secrets@v2
+        with:
+          secrets: |-
+            OPENAI_API_KEY:${{ vars.GCP_PROJECT_ID }}/OPENAI_API_KEY
+
+      - name: Record extraction
+        if: inputs.mode == 'record'
+        env:
+          OPENAI_API_KEY: ${{ steps.vendor.outputs.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${OPENAI_API_KEY}"
+          mkdir -p "${RUNNER_TEMP}/record-extraction"
+          ARTIFACTS="$(python -m agentic_kg.paths --slot 'Artifacts directory')"
+          RECORDING="${ARTIFACTS}/ground-truth/extraction-recording.json"
+          python -m agentic_kg.migration.ingestion.recording \
+            --mode record \
+            --max-usd "${{ inputs.max_usd }}" \
+            --out "${RECORDING}" \
+            --summary-out "${RUNNER_TEMP}/record-extraction/run-summary.json"
+          cp "${RECORDING}" "${RUNNER_TEMP}/record-extraction/extraction-recording.json"
+
+      - name: Write run summary
+        if: always()
+        run: |
+          {
+            echo "## Extraction run summary"
+            if [ -f "${RUNNER_TEMP}/record-extraction/run-summary.json" ]; then
+              echo '```json'
+              cat "${RUNNER_TEMP}/record-extraction/run-summary.json"
+              echo '```'
+            elif [ -f "${RUNNER_TEMP}/record-extraction/estimate.json" ]; then
+              echo '```json'
+              cat "${RUNNER_TEMP}/record-extraction/estimate.json"
+              echo '```'
+            else
+              echo "No estimate or recording summary was written."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload extraction artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extraction-recording-${{ github.run_id }}
+          path: ${{ runner.temp }}/record-extraction/
+          retention-days: 30
+          if-no-files-found: warn
