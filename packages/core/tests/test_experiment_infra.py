@@ -179,6 +179,9 @@ class TestBrokerNetworkAndIdentityPath:
         assert "experiment_broker_token[0].secret_id" in block
         assert "OPENAI_API_KEY" in block
         assert "NEO4J_PASSWORD" in block
+        # The broker resolves LLM_REASONING_EFFORT like the rest of the LLM
+        # surface, so Terraform gives it the same shared llm_env block.
+        assert "for_each = local.llm_env" in block
 
     def test_only_machine_identities_may_invoke_the_broker(self, main_tf):
         sandbox = main_tf.split(
@@ -405,6 +408,24 @@ class TestBrokerNetworkAndIdentityPath:
         assert "local.experiment_broker_url" in main_tf
         # The old placeholder CIDR is no longer the enable switch.
         assert 'count = local.experiment_tier1_enabled ? 1 : 0' in main_tf
+
+    def test_gcp_diagnose_reads_broker_error_and_warning_logs(self):
+        text = (
+            _REPO_ROOT / ".github" / "workflows" / "gcp-diagnose.yml"
+        ).read_text(encoding="utf-8")
+        assert "agentic-kg-broker-staging" in text
+        assert 'resource.type=\\"cloud_run_revision\\"' in text
+        assert "severity=ERROR OR severity=WARNING" in text
+        assert "--freshness=24h" in text
+        assert 'payload.get("exc_info")' in text
+        assert "textPayload" in text
+        assert "gcloud secrets versions access" not in text
+
+    def test_ci_runs_the_broker_ledger_integration_test(self):
+        text = (
+            _REPO_ROOT / ".github" / "workflows" / "integration-tests.yml"
+        ).read_text(encoding="utf-8")
+        assert "test_experiment_ledger_neo4j.py" in text
 
 
 class TestBrokerTokenRotation:
