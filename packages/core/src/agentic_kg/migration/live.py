@@ -335,9 +335,19 @@ class LiveOpenAICompletionClient:
 
     deterministic = False
 
-    def __init__(self, *, model: str | None = None, temperature: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> None:
         self._model = model
         self._temperature = temperature
+        self._max_tokens = max_tokens
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
 
     def complete(self, prompt: str, *, system: str | None = None) -> str:  # pragma: no cover
         import os
@@ -358,10 +368,15 @@ class LiveOpenAICompletionClient:
         # Resolve through the same surface as `extraction.llm_client`
         # (`LLM_MODEL`/legacy env first, then the passed model, then the
         # current default), so one env flip reaches this adapter too.
-        from agentic_kg.llm_config import resolve_llm_model, resolve_reasoning_effort
+        from agentic_kg.llm_config import (
+            resolve_llm_model,
+            resolve_max_output_tokens,
+            resolve_reasoning_effort,
+        )
 
         model = resolve_llm_model("openai", explicit=self._model)
         reasoning_effort = resolve_reasoning_effort()
+        budget = resolve_max_output_tokens(self._max_tokens)
         client = AsyncOpenAI(api_key=key)
         # The OpenAI SDK's message param type is a union of TypedDicts; this
         # adapter is a staging-only path and the SDK is imported lazily, so the
@@ -371,30 +386,54 @@ class LiveOpenAICompletionClient:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        async def _call() -> str:
+        async def _call() -> tuple[str, int, int]:
             # One client per call, closed in the same event loop: the async
             # transport binds to the loop, and `complete` drives a fresh
             # `asyncio.run` each time, so a shared client would cross loops.
             try:
                 # Same request-shape rule as `extraction.llm_client`: name the
-                # reasoning effort explicitly, and omit sampling parameters for
-                # a reasoning request (current reasoning models reject them).
+                # reasoning effort explicitly, bound the completion budget, and
+                # omit sampling parameters for a reasoning request (current
+                # reasoning models reject them).
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": messages,
                     "reasoning_effort": reasoning_effort,
+                    "max_completion_tokens": budget,
                 }
                 if reasoning_effort == "none":
                     kwargs["temperature"] = self._temperature
                 response = await client.chat.completions.create(**kwargs)
-                return response.choices[0].message.content or ""
+                content = response.choices[0].message.content or ""
+                usage = getattr(response, "usage", None)
+                prompt_tokens = (
+                    int(getattr(usage, "prompt_tokens", 0) or 0)
+                    if usage is not None
+                    else 0
+                )
+                completion_tokens = (
+                    int(getattr(usage, "completion_tokens", 0) or 0)
+                    if usage is not None
+                    else 0
+                )
+                return content, prompt_tokens, completion_tokens
             finally:
                 await client.close()
 
         try:
-            return asyncio.run(_call())
+            content, prompt_tokens, completion_tokens = asyncio.run(_call())
         except Exception as exc:  # noqa: BLE001 - surface as a client failure
             raise LiveAcquisitionError(f"OpenAI completion failed: {exc}") from exc
+
+        if prompt_tokens <= 0 or completion_tokens <= 0:
+            from agentic_kg.extraction.llm_client import estimate_tokens
+
+            prompt_tokens = prompt_tokens or estimate_tokens(prompt, system, 0)
+            completion_tokens = completion_tokens or estimate_tokens(content, None, 0)
+        self.calls += 1
+        self.input_tokens += prompt_tokens
+        self.output_tokens += completion_tokens
+        return content
 
 
 __all__ = [

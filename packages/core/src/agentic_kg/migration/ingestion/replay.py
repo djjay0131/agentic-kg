@@ -43,7 +43,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,48 @@ def _items_for(extractor_id: str, payload: Mapping[str, Any]) -> list[dict[str, 
     )
 
 
+@dataclass(frozen=True)
+class PromptRequest:
+    """One completion request the ingestion run would make.
+
+    Enumeration is shared by the replayed importer, the cost estimate and the
+    live recording so all three send the same prompts in the same order. A
+    second loop over the chunker and extractors is how those would silently
+    drift apart.
+    """
+
+    paper_slug: str
+    chunk_position: int
+    chunk_fragment: str
+    extractor_id: str
+    system: str | None
+    prompt: str
+
+
+def iter_requests(
+    papers: Sequence[CorpusPaper],
+    *,
+    extractors: Sequence[ExtractorConfig] | None = None,
+) -> Iterator[PromptRequest]:
+    """Yield every (paper, chunk, extractor) request in a stable order."""
+    configs = tuple(extractors) if extractors is not None else research_extractors()
+    chunker = SectionChunker()
+    for paper in papers:
+        document = paper.to_document().to_kgis_document()
+        chunks = chunker.chunk(document)
+        for position, chunk in enumerate(chunks):
+            for config in configs:
+                system, prompt = config.render(chunk.text)
+                yield PromptRequest(
+                    paper_slug=paper.slug,
+                    chunk_position=position,
+                    chunk_fragment=chunk.fragment,
+                    extractor_id=config.extractor_id,
+                    system=system,
+                    prompt=prompt,
+                )
+
+
 def importer_responses(
     papers: Sequence[CorpusPaper],
     *,
@@ -167,18 +210,18 @@ def importer_responses(
     shape and exercises the empty-response path, which is the one a real model
     hits most often.
     """
-    configs = tuple(extractors) if extractors is not None else research_extractors()
-    chunker = SectionChunker()
+    payloads = {
+        paper.slug: yaml.safe_load(paper.importer_path.read_text(encoding="utf-8")) or {}
+        for paper in papers
+    }
     responses: dict[str, str] = {}
-    for paper in papers:
-        payload = yaml.safe_load(paper.importer_path.read_text(encoding="utf-8")) or {}
-        document = paper.to_document().to_kgis_document()
-        chunks = chunker.chunk(document)
-        for position, chunk in enumerate(chunks):
-            for config in configs:
-                system, prompt = config.render(chunk.text)
-                items = _items_for(config.extractor_id, payload) if position == 0 else []
-                responses[request_key(prompt, system)] = json.dumps(items)
+    for request in iter_requests(papers, extractors=extractors):
+        items = (
+            _items_for(request.extractor_id, payloads[request.paper_slug])
+            if request.chunk_position == 0
+            else []
+        )
+        responses[request_key(request.prompt, request.system)] = json.dumps(items)
     return responses
 
 
@@ -248,9 +291,11 @@ def assert_no_live_provider(environ: Mapping[str, str] | None = None) -> None:
 __all__ = [
     "LIVE_PROVIDER_ENV",
     "REPLAY_CONFIDENCE",
+    "PromptRequest",
     "assert_no_live_provider",
     "importer_replay_client",
     "importer_responses",
+    "iter_requests",
     "recording_client",
     "replay_client_from_file",
     "save_recording",

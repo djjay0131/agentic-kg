@@ -674,14 +674,35 @@ def build_graph_arm(
     passages_by_slug: Mapping[str, Sequence[Passage]],
     *,
     importer_output: Path | str | None,
+    graph_recording: Path | str | None = None,
     k: int = DEFAULT_K,
 ) -> ArmResult:
-    """Build arm B from the deterministic migration-evaluation ledger arm."""
-    definition = (
-        "the deterministic `new` ledger arm (`build_new_arm` over replayed "
-        f"completions), plus one relation hop at discount {HOP_DISCOUNT}"
-    )
-    if importer_output is None:
+    """Build arm B from the deterministic migration-evaluation ledger arm.
+
+    When ``graph_recording`` names a committed live-model recording, the arm
+    replays it with :func:`replay_client_from_file`; otherwise it falls back to
+    :func:`importer_replay_client` (the legacy-importer-derived fixture).  A
+    prompt the recording does not hold raises ``ReplayMiss`` rather than
+    silently shrinking the arm.
+    """
+    recording_path = Path(graph_recording) if graph_recording is not None else None
+    if recording_path is not None and not recording_path.is_file():
+        raise FileNotFoundError(
+            f"extraction recording not found: {recording_path}"
+        )
+    using_recording = recording_path is not None
+    if using_recording:
+        definition = (
+            "the deterministic `new` ledger arm (`build_new_arm` over a recorded "
+            "model completion replay), plus one relation hop at discount "
+            f"{HOP_DISCOUNT}"
+        )
+    else:
+        definition = (
+            "the deterministic `new` ledger arm (`build_new_arm` over replayed "
+            f"completions), plus one relation hop at discount {HOP_DISCOUNT}"
+        )
+    if not using_recording and importer_output is None:
         return ArmResult(
             name="B",
             definition=definition,
@@ -697,8 +718,10 @@ def build_graph_arm(
         from agentic_kg.migration.ingestion import (
             ShadowStores,
             importer_replay_client,
+            replay_client_from_file,
             run_shadow_ingestion,
         )
+        from agentic_kg.migration.ingestion._contracts import ReplayMiss
         from agentic_kg.migration.ingestion.arm_export import as_arm_payload, to_arm_papers
         from agentic_kg.migration.ingestion.corpus import SLUG_TO_IMPORTER_FILE, CorpusPaper
 
@@ -725,7 +748,7 @@ def build_graph_arm(
             note=f"the optional migration extra is not installed: {exc}",
         )
 
-    importer_dir = Path(importer_output)
+    importer_dir = Path(importer_output) if importer_output is not None else None
     papers: list[CorpusPaper] = []
     for slug in sorted(corpus):
         if slug not in SLUG_TO_IMPORTER_FILE or slug not in PAPER_DOIS:
@@ -739,8 +762,11 @@ def build_graph_arm(
                 ),
             )
         text_path = Path(f"paper_{slug}.txt")
-        importer_path = importer_dir / SLUG_TO_IMPORTER_FILE[slug]
-        if not importer_path.is_file():
+        filename = SLUG_TO_IMPORTER_FILE[slug]
+        importer_path = (
+            importer_dir / filename if importer_dir is not None else Path(filename)
+        )
+        if not using_recording and not importer_path.is_file():
             return ArmResult(
                 name="B",
                 definition=definition,
@@ -762,18 +788,29 @@ def build_graph_arm(
             )
         )
 
+    client = (
+        replay_client_from_file(recording_path)
+        if recording_path is not None
+        else importer_replay_client(papers)
+    )
     doi_to_slug = {paper.doi.casefold(): paper.slug for paper in papers}
     stores = ShadowStores.in_memory()
     try:
         shadow = run_shadow_ingestion(
             papers,
             config=MigrationConfig(use_kgis_ingestion=True, use_kgcs_resolution=False),
-            client=importer_replay_client(papers),
+            client=client,
             stores=stores,
             include_papers=False,
         )
     finally:
         stores.close()
+    replay_misses = [f for f in shadow.report.failures if "ReplayMiss" in f]
+    if replay_misses:
+        raise ReplayMiss(
+            f"extraction recording misses {len(replay_misses)} prompt(s): "
+            + "; ".join(replay_misses[:3])
+        )
 
     shadow_papers = to_arm_papers(
         [*shadow.paper_candidates, *shadow.candidates], doi_to_slug=doi_to_slug
@@ -799,7 +836,10 @@ def build_graph_arm(
     coverage = {
         "papers_with_candidates": sorted(data.candidate_papers),
         "papers": sorted(corpus),
+        "client": "recording" if using_recording else "importer_replay",
     }
+    if recording_path is not None:
+        coverage["recording"] = recording_path.name
     return score_graph_arm(
         question_set, passages_by_slug, data, k=k, coverage=coverage
     )
@@ -1297,6 +1337,7 @@ def run_baseline(
     *,
     commit: str,
     importer_output: Path | str | None = None,
+    graph_recording: Path | str | None = None,
     k: int = DEFAULT_K,
     seed: int = DEFAULT_SEED,
     resamples: int = DEFAULT_RESAMPLES,
@@ -1304,7 +1345,12 @@ def run_baseline(
     """Score A, B and C and assemble the report."""
     arm_a = arm_full_text(question_set, passages_by_slug, k=k)
     arm_b = build_graph_arm(
-        question_set, corpus, passages_by_slug, importer_output=importer_output, k=k
+        question_set,
+        corpus,
+        passages_by_slug,
+        importer_output=importer_output,
+        graph_recording=graph_recording,
+        k=k,
     )
     arm_c = arm_fused(question_set, arm_a, arm_b, k=k)
     return build_report(
@@ -1502,12 +1548,21 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     if coverage:
         covered = coverage.get("papers_with_candidates") or []
         papers = coverage.get("papers") or []
-        lines += [
-            f"Arm B had ledger candidates for {len(covered)} of {len(papers)} papers "
-            f"({', '.join(covered) if covered else 'none'}); the replay fixture is a stub "
-            "for the rest, which depresses arm B honestly rather than silently.",
-            "",
-        ]
+        if coverage.get("client") == "recording":
+            lines += [
+                f"Arm B had ledger candidates for {len(covered)} of {len(papers)} papers "
+                f"({', '.join(covered) if covered else 'none'}). Arm B's completions came "
+                f"from the committed live extraction recording "
+                f"`{coverage.get('recording', '')}`; no legacy-importer replay was used.",
+                "",
+            ]
+        else:
+            lines += [
+                f"Arm B had ledger candidates for {len(covered)} of {len(papers)} papers "
+                f"({', '.join(covered) if covered else 'none'}); the replay fixture is a stub "
+                "for the rest, which depresses arm B honestly rather than silently.",
+                "",
+            ]
     lines += [
         "## Passage-level metrics",
         "",
@@ -1575,6 +1630,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--importer-output",
         help="importer-output fixtures the arm B replay reads; omit to report arm B unavailable",
     )
+    parser.add_argument(
+        "--graph-recording",
+        help=(
+            "committed live-model extraction recording for arm B; takes precedence "
+            "over --importer-output and raises ReplayMiss on an unrecorded prompt"
+        ),
+    )
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="ranking cutoff (default 10)")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="bootstrap seed (default 0)")
     parser.add_argument(
@@ -1602,6 +1664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             passages_by_slug,
             commit=args.commit or _git_commit(),
             importer_output=args.importer_output,
+            graph_recording=args.graph_recording,
             k=args.k,
             seed=args.seed,
             resamples=args.resamples,

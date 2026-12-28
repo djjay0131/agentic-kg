@@ -134,3 +134,32 @@ over the draft question set; every number in it is provisional.
 
 - No dense arm, no canonical-graph arm, no new question set, no result threshold.
 - No change to the deterministic skeleton, ontology, schema, write path or Terraform.
+
+## Live-extraction recording follow-up (2026-12-28)
+
+The provisional report's arm B is weak because `importer_replay_client` carries
+ledger candidates for only four of the eight papers. This follow-up adds the
+missing recording path without committing a recording or spending in CI on its
+own:
+
+- `python -m agentic_kg.migration.ingestion.recording --estimate-only` is
+  deterministic and offline; it builds the exact prompts the recording would
+  send (shared with `importer_replay_client` through `iter_requests`), counts
+  them with the existing estimator, and prices the worst case from the reviewed
+  table under `config/`.
+- `.github/workflows/record-extraction.yml` is manual-only (`mode` =
+  `estimate|record`, `max_usd`). Estimate prints to the job summary and stops;
+  record refuses to start above `max_usd`, runs through
+  `recording_client(<real client>)`, stops when measured spend passes the cap,
+  writes the fixture with `save_recording`, and uploads it with a run summary
+  (calls, tokens, cost, model, reasoning effort, git SHA, UTC time). The key is
+  fetched in CI by the existing vendor-key reader identity.
+- The fixture path resolves through `agentic_kg.paths` to the Artifacts slot's
+  `ground-truth/extraction-recording.json`. The retrieval baseline's graph arm
+  replays it via `--graph-recording`/`replay_client_from_file` when supplied,
+  keeps `importer_replay_client` as the documented fallback, and treats
+  `ReplayMiss` as a hard error.
+
+No recording is committed in this change. The owner-authorized recording run,
+its committed fixture, and the regenerated report/D-8.7 reading are the
+follow-up.

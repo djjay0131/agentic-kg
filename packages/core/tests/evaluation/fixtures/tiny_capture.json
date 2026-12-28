@@ -1,0 +1,7 @@
+{
+  "651f71f9be2a2956889e8161889f41bc": "[{\"name\": \"Tiny Graph Model\", \"description\": \"A tiny model.\", \"architecture\": \"graph\", \"model_type\": \"retrieval\", \"year_introduced\": 2026, \"quoted_text\": \"We study retrieval over knowledge graphs in a controlled setting.\", \"confidence\": 0.9}]",
+  "bed1ade64aaee6781c9f46ea2ca89732": "[{\"name\": \"Graph Retrieval\", \"description\": \"Rank passages with a graph hop.\", \"method_type\": \"retrieval\", \"quoted_text\": \"We study retrieval over knowledge graphs in a controlled setting.\", \"confidence\": 0.9}]",
+  "d4191a73e394df7d7108a5953432052b": "[{\"statement\": \"Retrieval over a tiny corpus needs better ranking.\", \"quoted_text\": \"We study retrieval over knowledge graphs in a controlled setting.\", \"section\": \"abstract\", \"confidence\": 0.9}]",
+  "f4de83db923b922b5745f1b4dcaa25f5": "[{\"name\": \"retrieval\", \"level\": \"area\", \"quoted_text\": \"We study retrieval over knowledge graphs in a controlled setting.\", \"confidence\": 0.9}]",
+  "f5b73f7666bbc1ff4a340544fe5f2986": "[{\"name\": \"knowledge graph\", \"description\": \"A graph of entities and relations.\", \"quoted_text\": \"We study retrieval over knowledge graphs in a controlled setting.\", \"confidence\": 0.9}]"
+}
