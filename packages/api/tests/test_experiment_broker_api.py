@@ -107,6 +107,62 @@ def test_over_cap_call_returns_429(client, broker):
     assert "cap_requests" in second.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            "/internal/experiments/broker/chat",
+            {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (
+            "/internal/experiments/broker/embed",
+            {"model": EMBED, "input": ["a"]},
+        ),
+    ],
+)
+def test_unexpected_error_returns_json_detail_and_redacts_secret(
+    client, broker, caplog, monkeypatch, path, payload
+):
+    secret = "sk-live-super-secret-key"
+
+    class _ExplodingLedger(InMemoryLedger):
+        def settle(self, run_id, **kwargs):
+            raise RuntimeError(
+                f"cost accounting failed with {secret} " + ("x" * 500)
+            )
+
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    service = BrokerService(
+        secret=SECRET,
+        provider=FakeProvider(reply="ok", input_tokens=10, output_tokens=4),
+        ledger=_ExplodingLedger(),
+        caller_allowlist={CALLER},
+    )
+    app.dependency_overrides[experiment_broker.get_broker_service] = lambda: service
+    try:
+        with caplog.at_level(
+            "ERROR", logger="agentic_kg_api.routers.experiment_broker"
+        ):
+            response = client.post(path, headers=_headers(_token()), json=payload)
+    finally:
+        app.dependency_overrides[experiment_broker.get_broker_service] = (
+            lambda: broker
+        )
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail.startswith("broker_internal_error: RuntimeError: ")
+    assert "cost accounting failed" in detail
+    assert secret not in detail
+    assert "[redacted]" in detail
+    assert len(detail) <= 300
+    assert any(
+        record.exc_info
+        for record in caplog.records
+        if record.name == "agentic_kg_api.routers.experiment_broker"
+    )
+
+
 def test_wrong_caller_returns_401(client, broker):
     app.dependency_overrides[experiment_broker.require_broker_caller] = (
         lambda: "intruder@example.test"

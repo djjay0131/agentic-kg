@@ -125,10 +125,14 @@ RETURN reason, l
 _SETTLE = f"""
 MATCH (l:{LABEL_EXPERIMENT_LEDGER} {{uid: $uid}})
 WITH l
-SET l.reserved_requests = max(0, coalesce(l.reserved_requests, 0) - $req),
-    l.reserved_input_tokens = max(0, coalesce(l.reserved_input_tokens, 0) - $tok_in),
-    l.reserved_output_tokens = max(0, coalesce(l.reserved_output_tokens, 0) - $tok_out),
-    l.reserved_cost_usd = max(0.0, coalesce(l.reserved_cost_usd, 0.0) - $cost),
+SET l.reserved_requests = CASE WHEN coalesce(l.reserved_requests, 0) - $req > 0
+        THEN coalesce(l.reserved_requests, 0) - $req ELSE 0 END,
+    l.reserved_input_tokens = CASE WHEN coalesce(l.reserved_input_tokens, 0) - $tok_in > 0
+        THEN coalesce(l.reserved_input_tokens, 0) - $tok_in ELSE 0 END,
+    l.reserved_output_tokens = CASE WHEN coalesce(l.reserved_output_tokens, 0) - $tok_out > 0
+        THEN coalesce(l.reserved_output_tokens, 0) - $tok_out ELSE 0 END,
+    l.reserved_cost_usd = CASE WHEN coalesce(l.reserved_cost_usd, 0.0) - $cost > 0.0
+        THEN coalesce(l.reserved_cost_usd, 0.0) - $cost ELSE 0.0 END,
     l.requests = coalesce(l.requests, 0) + $actual_req,
     l.input_tokens = coalesce(l.input_tokens, 0) + $actual_in,
     l.output_tokens = coalesce(l.output_tokens, 0) + $actual_out,
@@ -156,10 +160,14 @@ RETURN l
 
 _RELEASE = f"""
 MATCH (l:{LABEL_EXPERIMENT_LEDGER} {{uid: $uid}})
-SET l.reserved_requests = max(0, coalesce(l.reserved_requests, 0) - $req),
-    l.reserved_input_tokens = max(0, coalesce(l.reserved_input_tokens, 0) - $tok_in),
-    l.reserved_output_tokens = max(0, coalesce(l.reserved_output_tokens, 0) - $tok_out),
-    l.reserved_cost_usd = max(0.0, coalesce(l.reserved_cost_usd, 0.0) - $cost),
+SET l.reserved_requests = CASE WHEN coalesce(l.reserved_requests, 0) - $req > 0
+        THEN coalesce(l.reserved_requests, 0) - $req ELSE 0 END,
+    l.reserved_input_tokens = CASE WHEN coalesce(l.reserved_input_tokens, 0) - $tok_in > 0
+        THEN coalesce(l.reserved_input_tokens, 0) - $tok_in ELSE 0 END,
+    l.reserved_output_tokens = CASE WHEN coalesce(l.reserved_output_tokens, 0) - $tok_out > 0
+        THEN coalesce(l.reserved_output_tokens, 0) - $tok_out ELSE 0 END,
+    l.reserved_cost_usd = CASE WHEN coalesce(l.reserved_cost_usd, 0.0) - $cost > 0.0
+        THEN coalesce(l.reserved_cost_usd, 0.0) - $cost ELSE 0.0 END,
     l.revision = coalesce(l.revision, 0) + 1
 RETURN l
 """

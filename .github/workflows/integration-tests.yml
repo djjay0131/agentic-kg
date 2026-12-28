@@ -374,6 +374,17 @@ jobs:
             -v --tb=short \
             --junitxml=test-results/integration-tests.xml
 
+      - name: Run broker ledger integration tests
+        # The durable ledger's settle/release Cypher only runs against a real
+        # Neo4j; the unit suite uses an in-memory ledger and cannot catch a
+        # query the server rejects. That gap let a bad max(0, x) ship and turn
+        # the first successful brokered chat into a 500.
+        run: |
+          pytest packages/core/tests/integration/test_experiment_ledger_neo4j.py \
+            -m integration \
+            -v --tb=short \
+            --junitxml=test-results/broker-ledger-integration-tests.xml
+
       - name: Run API read-model integration tests
         # Asserts canonical ProblemMention/ProblemConcept nodes ingested the
         # way the pipeline does are visible through /api/stats,
