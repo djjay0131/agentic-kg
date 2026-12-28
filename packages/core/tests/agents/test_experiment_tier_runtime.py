@@ -155,6 +155,33 @@ class TestTierProbes:
         assert report.ok is False
         assert report.category == "cap_not_enforced"
 
+    def test_tier_one_probe_accepts_empty_content_with_200(self):
+        class _EmptyContentHttp:
+            def __init__(self) -> None:
+                self.chat_calls = 0
+                self.payloads: list[dict] = []
+
+            def post(self, url, *, headers, json, timeout):
+                self.payloads.append(json)
+                if url.endswith("/embed"):
+                    return _Response(
+                        200, {"embeddings": [[0.1]], "run": {"requests": 2}}
+                    )
+                self.chat_calls += 1
+                if self.chat_calls == 1:
+                    return _Response(200, {"content": "", "run": {"requests": 1}})
+                return _Response(429, {"detail": "cap_requests: cap reached"})
+
+        config = _config()
+        config.broker_url = "http://broker.test"
+        config.broker_token_secret = "secret"
+        config.allowed_models = ["gpt-6.2-sol", "text-embedding-3-small"]
+        http = _EmptyContentHttp()
+        report = run_tier1_check(config, http=http)
+        assert report.ok is True
+        assert report.category == "ok"
+        assert http.payloads[0]["max_tokens"] == 256
+
     def test_frontend_404_is_reported_as_unreachable_not_a_route_bug(self):
         # The 2026-12-09 staging deploy: the request left over managed egress,
         # so the internal-only broker's Google Frontend answered with an HTML

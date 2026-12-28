@@ -44,6 +44,7 @@ from agentic_kg.agents.experiment_tiers import (
 from agentic_kg.agents.experiment_tiers import (
     server_caps as default_server_caps,
 )
+from agentic_kg.llm_config import resolve_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -627,6 +628,72 @@ def _messages_text(messages: list[Mapping[str, Any]]) -> str:
 # =============================================================================
 
 
+_PROVIDER_ERROR_EXCERPT_LIMIT = 300
+
+
+def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
+    redacted = text
+    for secret in secrets:
+        if secret:
+            redacted = redacted.replace(secret, "[redacted]")
+    return redacted
+
+
+def _provider_error_excerpt(response: Any, *, secrets: Sequence[str] = ()) -> str:
+    """A short, sanitised excerpt of a provider's error body.
+
+    Reads only the response body (never request headers), redacts any
+    configured key, collapses whitespace and truncates to
+    :data:`_PROVIDER_ERROR_EXCERPT_LIMIT` characters.
+    """
+    excerpt = ""
+    body: Any = None
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 - a non-JSON error body is still useful
+        body = None
+    if isinstance(body, Mapping):
+        error = body.get("error")
+        if isinstance(error, Mapping):
+            message = error.get("message")
+            code = error.get("code") or error.get("type")
+            parts: list[str] = []
+            if code:
+                parts.append(f"code={code}")
+            if message:
+                parts.append(str(message))
+            excerpt = "; ".join(parts)
+        elif error is not None:
+            excerpt = str(error)
+        if not excerpt and body.get("detail") is not None:
+            excerpt = str(body.get("detail"))
+        if not excerpt:
+            excerpt = json.dumps(body, default=str)
+    if not excerpt:
+        try:
+            excerpt = str(response.text)
+        except Exception:  # noqa: BLE001 - detail is best effort
+            excerpt = ""
+    excerpt = _redact_secrets(excerpt, secrets)
+    excerpt = " ".join(excerpt.split())
+    if len(excerpt) > _PROVIDER_ERROR_EXCERPT_LIMIT:
+        excerpt = excerpt[: _PROVIDER_ERROR_EXCERPT_LIMIT - 3].rstrip() + "..."
+    return excerpt
+
+
+def _provider_http_error(
+    label: str,
+    response: Any,
+    *,
+    secrets: Sequence[str] = (),
+) -> BrokerProviderError:
+    excerpt = _provider_error_excerpt(response, secrets=secrets)
+    message = f"{label} ({response.status_code})"
+    if excerpt:
+        message = f"{message}: {excerpt}"
+    return BrokerProviderError(message, code="provider_http_error")
+
+
 @dataclass
 class ProviderResult:
     content: str
@@ -744,10 +811,19 @@ class OpenAICompatibleProvider:
         api_key: str | None = None,
         base_url: str = "https://api.openai.com/v1",
         embedding_base_url: str | None = None,
+        http_client: Any | None = None,
     ) -> None:
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.embedding_base_url = (embedding_base_url or base_url).rstrip("/")
+        self._http_client = http_client
+
+    def _http(self) -> Any:
+        if self._http_client is not None:
+            return self._http_client
+        import httpx
+
+        return httpx
 
     def _key(self) -> str:
         if not self.api_key:
@@ -765,23 +841,26 @@ class OpenAICompatibleProvider:
         temperature: float,
         timeout: float,
     ) -> ProviderResult:
-        import httpx
-
-        response = httpx.post(
+        key = self._key()
+        effort = resolve_reasoning_effort()
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": list(messages),
+            "max_completion_tokens": max_tokens,
+        }
+        if effort:
+            payload["reasoning_effort"] = effort
+        if effort in (None, "", "none"):
+            payload["temperature"] = temperature
+        response = self._http().post(
             f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self._key()}"},
-            json={
-                "model": model,
-                "messages": list(messages),
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            },
+            headers={"Authorization": f"Bearer {key}"},
+            json=payload,
             timeout=timeout,
         )
         if response.status_code >= 400:
-            raise BrokerProviderError(
-                f"provider chat failed ({response.status_code})",
-                code="provider_http_error",
+            raise _provider_http_error(
+                "provider chat failed", response, secrets=[key]
             )
         body = response.json()
         choices = body.get("choices") or []
@@ -802,18 +881,16 @@ class OpenAICompatibleProvider:
         texts: list[str],
         timeout: float,
     ) -> ProviderEmbedding:
-        import httpx
-
-        response = httpx.post(
+        key = self._key()
+        response = self._http().post(
             f"{self.embedding_base_url}/embeddings",
-            headers={"Authorization": f"Bearer {self._key()}"},
+            headers={"Authorization": f"Bearer {key}"},
             json={"model": model, "input": texts},
             timeout=timeout,
         )
         if response.status_code >= 400:
-            raise BrokerProviderError(
-                f"provider embeddings failed ({response.status_code})",
-                code="provider_http_error",
+            raise _provider_http_error(
+                "provider embeddings failed", response, secrets=[key]
             )
         body = response.json()
         embeddings = [
@@ -835,10 +912,19 @@ class AnthropicProvider:
         api_key: str | None = None,
         base_url: str = "https://api.anthropic.com/v1",
         embeddings: Provider | None = None,
+        http_client: Any | None = None,
     ) -> None:
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.embeddings = embeddings or OpenAICompatibleProvider()
+        self._http_client = http_client
+
+    def _http(self) -> Any:
+        if self._http_client is not None:
+            return self._http_client
+        import httpx
+
+        return httpx
 
     def chat(
         self,
@@ -849,8 +935,6 @@ class AnthropicProvider:
         temperature: float,
         timeout: float,
     ) -> ProviderResult:
-        import httpx
-
         if not self.api_key:
             raise BrokerProviderError(
                 "the broker has no Anthropic key configured", code="no_provider_key"
@@ -873,7 +957,7 @@ class AnthropicProvider:
         }
         if system:
             payload["system"] = system
-        response = httpx.post(
+        response = self._http().post(
             f"{self.base_url}/messages",
             headers={
                 "x-api-key": self.api_key,
@@ -883,9 +967,8 @@ class AnthropicProvider:
             timeout=timeout,
         )
         if response.status_code >= 400:
-            raise BrokerProviderError(
-                f"provider chat failed ({response.status_code})",
-                code="provider_http_error",
+            raise _provider_http_error(
+                "provider chat failed", response, secrets=[self.api_key]
             )
         body = response.json()
         content = "".join(

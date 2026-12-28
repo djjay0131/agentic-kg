@@ -1775,7 +1775,7 @@ def run_tier1_check(
                 "messages": [
                     {"role": "user", "content": "Reply with the single word ok."}
                 ],
-                "max_tokens": 8,
+                "max_tokens": 256,
             },
         )
         if chat.status_code >= 400:

@@ -10,16 +10,20 @@ from __future__ import annotations
 import json
 import threading
 
+import httpx
 import pytest
 from agentic_kg.agents.experiment_broker import (
     TOKEN_SECRET_PLACEHOLDER,
+    AnthropicProvider,
     BrokerAuthError,
     BrokerCapExceeded,
     BrokerModelNotAllowed,
+    BrokerProviderError,
     BrokerService,
     BrokerUnavailable,
     FakeProvider,
     InMemoryLedger,
+    OpenAICompatibleProvider,
     RunTokenClaims,
     mint_run_token,
     sign_run_token,
@@ -510,3 +514,226 @@ class TestTokenIsNotEvidence:
         token = _token()
         usage = service.usage(token, caller=CALLER)
         assert token not in json.dumps(usage)
+
+
+class TestOpenAIProviderRequestShape:
+    def test_reasoning_model_uses_max_completion_tokens_and_omits_temperature(
+        self, monkeypatch
+    ):
+        captured: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            captured["auth"] = request.headers.get("authorization")
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 7,
+                        "completion_tokens": 25,
+                        "completion_tokens_details": {"reasoning_tokens": 20},
+                    },
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            result = provider.chat(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                temperature=0.0,
+                timeout=5.0,
+            )
+
+        body = captured["body"]
+        assert body["model"] == MODEL
+        assert body["max_completion_tokens"] == 256
+        assert "max_tokens" not in body
+        assert "temperature" not in body
+        assert body["reasoning_effort"] == "medium"
+        assert captured["auth"] == "Bearer sk-test-key"
+        assert result.content == "ok"
+        assert result.input_tokens == 7
+        # Reasoning tokens are reported inside completion_tokens, so they are
+        # charged as output tokens.
+        assert result.output_tokens == 25
+
+    def test_non_reasoning_effort_keeps_temperature(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                },
+            )
+
+        monkeypatch.setenv("LLM_REASONING_EFFORT", "none")
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            provider.chat(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                temperature=0.2,
+                timeout=5.0,
+            )
+
+        body = captured["body"]
+        assert body["reasoning_effort"] == "none"
+        assert body["temperature"] == 0.2
+        assert body["max_completion_tokens"] == 16
+        assert "max_tokens" not in body
+
+    def test_chat_error_excerpt_is_truncated_and_sanitised(self, monkeypatch):
+        secret = "sk-live-super-secret-value"
+        long_message = (
+            "Unsupported parameter: max_tokens. " + ("x" * 600) + f" key={secret}"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": long_message,
+                        "code": "unsupported_parameter",
+                    }
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(api_key=secret, http_client=http)
+            with pytest.raises(BrokerProviderError) as exc:
+                provider.chat(
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=256,
+                    temperature=0.0,
+                    timeout=5.0,
+                )
+
+        message = str(exc.value)
+        excerpt = message.split(": ", 1)[1]
+        assert exc.value.code == "provider_http_error"
+        assert "provider chat failed (400)" in message
+        assert "code=unsupported_parameter" in excerpt
+        assert "Unsupported parameter: max_tokens" in excerpt
+        assert excerpt.endswith("...")
+        assert len(excerpt) <= 300
+        assert secret not in message
+        assert "Authorization" not in message
+        assert "Bearer" not in message
+
+    def test_embeddings_error_includes_excerpt(self):
+        secret = "sk-embed-secret-value"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                json={
+                    "error": {
+                        "message": "Incorrect API key provided",
+                        "code": "invalid_api_key",
+                    }
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(api_key=secret, http_client=http)
+            with pytest.raises(BrokerProviderError) as exc:
+                provider.embed(model=EMBED, texts=["a"], timeout=5.0)
+
+        message = str(exc.value)
+        assert "provider embeddings failed (401)" in message
+        assert "code=invalid_api_key" in message
+        assert "Incorrect API key provided" in message
+        assert secret not in message
+
+    def test_broker_charges_reasoning_completion_tokens(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 7,
+                        "completion_tokens": 120,
+                        "completion_tokens_details": {"reasoning_tokens": 100},
+                    },
+                },
+            )
+
+        monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = OpenAICompatibleProvider(
+                api_key="sk-test-key", http_client=http
+            )
+            service = BrokerService(
+                secret=SECRET,
+                provider=provider,
+                prices=PRICES,
+                ledger=InMemoryLedger(),
+                caller_allowlist={CALLER},
+                clock=lambda: 1_000.0,
+            )
+            result = service.chat(
+                _token(),
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=256,
+                caller=CALLER,
+            )
+
+        assert captured["body"]["max_completion_tokens"] == 256
+        assert result["usage"]["output_tokens"] == 120
+        expected = (7 * 10.0 + 120 * 20.0) / 1_000_000.0
+        assert result["usage"]["cost_usd"] == pytest.approx(expected)
+
+
+class TestAnthropicProviderErrors:
+    def test_error_excerpt_is_included_and_sanitised(self):
+        secret = "sk-ant-secret-value"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "max_tokens: must be positive",
+                    },
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            provider = AnthropicProvider(api_key=secret, http_client=http)
+            with pytest.raises(BrokerProviderError) as exc:
+                provider.chat(
+                    model="claude-sonnet-5-5",
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=64,
+                    temperature=0.0,
+                    timeout=5.0,
+                )
+
+        message = str(exc.value)
+        assert "provider chat failed (400)" in message
+        assert "code=invalid_request_error" in message
+        assert "max_tokens: must be positive" in message
+        assert secret not in message

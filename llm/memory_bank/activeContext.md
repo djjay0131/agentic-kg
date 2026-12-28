@@ -7,6 +7,26 @@ Last updated: 2026-12-10
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
 
+## Broker chat request for reasoning models + probe budget (2026-12-28, T84)
+
+`fix/broker-reasoning-chat-params` fixes the staging Tier 1 chat probe 400
+(`provider_http_error: provider chat failed (400)`) on `gpt-6.2-sol`.
+
+- **Request shape mirrors the main client.** `OpenAICompatibleProvider.chat` sends
+  `max_completion_tokens` (not `max_tokens`), passes `reasoning_effort` from
+  `LLM_REASONING_EFFORT` (default `medium`), and sends `temperature` only when the
+  effort is `none`, matching `agentic_kg.extraction.llm_client`. Reasoning tokens
+  are inside OpenAI's `completion_tokens`, so the broker still charges them as
+  output tokens and against `max_output_tokens`.
+- **Provider errors say why.** A >= 400 response includes a sanitised, ~300-char
+  excerpt of the provider's error (`error.code`/`error.message`, or `detail`),
+  with any configured key redacted; applied to chat, embeddings and Anthropic.
+- **Probe leaves reasoning room.** The Tier 1 chat probe now asks for 256 tokens
+  (within its 2000 `max_output_tokens`/0.05 USD caps) and accepts an empty 200
+  response, since the probe checks reachability and auth.
+- **Tests.** Fake `httpx.MockTransport` request-shape/error/redaction tests
+  (OpenAI chat + embeddings, Anthropic) and an empty-content 200 probe test.
+
 ## Tier 1 probe: worker/ingest VPC could not reach the internal broker (2026-12-10, T82)
 
 `fix/broker-tier1-404` fixes Deploy Master 48425176079: `sandbox-check` in the
