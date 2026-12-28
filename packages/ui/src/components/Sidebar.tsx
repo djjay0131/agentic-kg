@@ -50,7 +50,7 @@ export default function Sidebar() {
   return (
     <aside className="w-64 bg-white border-r border-gray-200 min-h-screen">
       <div className="p-4 border-b border-gray-200">
-        <h1 className="text-xl font-bold text-primary-600">Agentic KG</h1>
+        <span className="block text-xl font-bold text-primary-600">Agentic KG</span>
         <p className="text-sm text-gray-500">Knowledge Graph Explorer</p>
       </div>
       <nav className="p-2">

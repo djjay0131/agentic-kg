@@ -96,9 +96,9 @@ test.describe('A1 — dashboard, browsing and search', () => {
     await expect(
       page.getByRole('link', { name: 'Back to problems' }),
     ).toBeVisible();
-    await expect(page.getByRole('heading', { level: 1 })).toContainText(
-      statement.slice(0, 24),
-    );
+    await expect(
+      page.getByRole('main').getByRole('heading', { level: 1 }),
+    ).toContainText(statement.slice(0, 24));
     await expect(page.getByText('Problem not found')).toHaveCount(0);
   });
 
