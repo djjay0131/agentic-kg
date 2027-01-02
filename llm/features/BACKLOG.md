@@ -24,7 +24,7 @@ Every spec that has reached SPECIFIED or beyond. Newest first within each theme.
 
 | # | Feature | Status | One-liner |
 |---|---------|--------|-----------|
-| RB-1 | [Retrieval baseline](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/retrieval-baseline.md) | IMPLEMENTED | Item 8 of the research-workflow patterns note (§5.1). Model-free retrieval comparison — BM25 full text vs the deterministic ledger arm vs their RRF fusion — over the draft 30-question set, with passage/paper Recall@5/10, MRR, nDCG@10, per-kind splits and seeded paired intervals. Closes part of D-3 / V-2; records the D-8.7 reading. |
+| RB-1 | [Retrieval baseline](https://github.com/djjay0131/agentic-kg/blob/master/llm/features/retrieval-baseline.md) | IMPLEMENTED | Item 8 of the research-workflow patterns note (§5.1). Model-free retrieval comparison — BM25 full text vs the deterministic ledger arm vs their RRF fusion — over the draft 30-question set, with passage/paper Recall@5/10, MRR, nDCG@10, per-kind splits and seeded paired intervals. Closes part of D-3 / V-2; records the provisional D-8.7 reading and the live-recording rerun (`docs/evaluation/retrieval-baseline-live-53333073504.md`, recording run 53333073504). |
 
 ### Entity expansion arc — E-1..E-8 + orchestration
 
