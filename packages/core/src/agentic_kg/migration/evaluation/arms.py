@@ -84,12 +84,14 @@ GOLD_ARM = "gold"
 #: whole ``kgis`` ingestion stack; the two are asserted to agree by
 #: ``tests/migration/ingestion/test_new_arm_availability.py``.
 UNAVAILABLE_REASON = (
-    "the KGIS shadow path runs, but only against a replay client whose responses "
-    "are derived from the legacy importer's own committed output — not from a "
-    "model. Grading it as the `new` arm would compare the legacy arm against a "
-    "copy of itself and report a meaningless 1.0. A real provider recording "
-    "(kgis RecordingCompletionClient, see migration/ingestion/replay.py) is the "
-    "one remaining step; until it exists this arm is unavailable, not empty."
+    "the KGIS shadow path runs, but this evaluation runner builds the `new` arm "
+    "from a replay client whose responses are derived from the legacy importer's "
+    "own committed output — not from a model. A real provider recording now "
+    "exists (workflow run 53333073504) and the retrieval baseline replays it, "
+    "but this runner does not load it yet; grading the replay surfaces as `new` "
+    "would compare the legacy arm against a copy of itself and report a "
+    "meaningless 1.0. Wiring the recording into the shadow run is the one step "
+    "left; until then this arm is unavailable, not empty."
 )
 
 

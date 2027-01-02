@@ -21,9 +21,10 @@ auditable:
   — the null is a declination, not an emptiness;
 * 29 of 29 carry ``REPLAY_CONFIDENCE`` — every one traces to the replay
   constant, none to a model;
-* 0 committed model recordings exist on disk;
-* the arm therefore reports ``ArmUnavailable``, and every metric about it is
-  ``None`` rather than ``0.0``.
+* a committed model recording now exists for the retrieval baseline (run
+  53333073504), but this evaluation runner does not load it;
+* the arm therefore still reports ``ArmUnavailable``, and every metric about it
+  is ``None`` rather than ``0.0``.
 
 The last bullet is the one that would do real damage if it were wrong. A graded
 recall of ``0.0`` asserts the new pipeline found nothing. The measured truth is
@@ -139,22 +140,22 @@ def test_every_gradeable_surface_traces_to_the_replay_constant(graded) -> None:
     assert len([e for p in graded for e in p.entities]) == GRADEABLE_SURFACES
 
 
-def test_no_model_recording_is_committed() -> None:
-    """The missing input, as a fact about the repository rather than a claim.
+def test_a_committed_recording_does_not_make_the_new_arm_available_without_wiring(
+    surface_index,
+) -> None:
+    """The recording exists now, but this runner does not load it.
 
-    ``replay_client_from_file`` is the slot a real recording drops into. Until
-    a recording exists there is nothing to load, and this is what makes the
-    declination unavoidable rather than a policy choice.
+    The committed live recording is wired into the retrieval baseline's arm B.
+    The migration evaluation runner still calls ``build_new_arm(None, ...)`` and
+    its replay surfaces are derived from the legacy importer, so the declination
+    stays true until the recording is wired into this shadow run.
     """
-    candidates = [
-        path
-        for path in REPO_ROOT.rglob("*recording*")
-        if path.is_file()
-        and ".venv" not in path.parts
-        and ".git" not in path.parts
-        and path.suffix in {".json", ".yml", ".yaml"}
-    ]
-    assert candidates == [], f"a recording exists - re-run the new arm: {candidates}"
+    from agentic_kg.migration.ingestion.recording import extraction_recording_path
+
+    recording = extraction_recording_path(start=Path(__file__))
+    assert recording.is_file(), f"committed recording missing at {recording}"
+    arm = build_new_arm(None, surface_index, graded_slugs=frozenset(GRADED_SLUGS))
+    assert isinstance(arm, ArmUnavailable)
 
 
 # --- what the harness reports as a result --------------------------------------

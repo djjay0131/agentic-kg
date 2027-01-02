@@ -43,7 +43,7 @@ Arm B had ledger candidates for 8 of 8 papers (cskg, cskg2, empire, fact_complet
 
 ## Side-by-side with the provisional report
 
-Comparison against [`retrieval-baseline-56629cf3.md`](retrieval-baseline-56629cf3.md) (the legacy-importer replay fixture). The old report is kept unchanged.
+Comparison against [`retrieval-baseline-56629cf3.md`](retrieval-baseline-56629cf3.html) (the legacy-importer replay fixture). The old report is kept unchanged.
 
 | metric | provisional A | live A | provisional B | live B | provisional C | live C |
 |---|---|---|---|---|---|---|
