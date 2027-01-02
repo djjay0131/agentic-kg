@@ -4,10 +4,20 @@ Integration tests for WebSocket infrastructure.
 Tests connection management, message broadcast, and disconnect handling.
 """
 
-import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
-from agentic_kg_api.websocket import ConnectionManager
+import pytest
+from agentic_kg.app_users import InMemoryUserStore
+from agentic_kg_api import iap
+from agentic_kg_api.authorisation import set_user_store
+from agentic_kg_api.config import reset_api_config
+from agentic_kg_api.websocket import ConnectionManager, ws_manager
+from starlette.websockets import WebSocketDisconnect
+
+from .iap_test_support import AUDIENCE, KID, make_signer, make_token
+
+PUBLIC_PEM, SIGNER = make_signer()
+WS_URL = "/api/agents/ws/workflows/test-reconnect"
 
 
 @pytest.fixture
@@ -173,3 +183,74 @@ class TestEventBus:
             )
         )
         assert len(received) == 0
+
+
+@pytest.fixture
+def iap_mode(monkeypatch):
+    monkeypatch.setenv("AUTH_MODE", "iap")
+    monkeypatch.setenv("IAP_AUDIENCE", AUDIENCE)
+    reset_api_config()
+    iap.reset_iap_key_cache()
+    monkeypatch.setattr(iap, "_fetch_iap_keys", lambda: {KID: PUBLIC_PEM})
+    yield
+    reset_api_config()
+    iap.reset_iap_key_cache()
+
+
+def _seed_users() -> InMemoryUserStore:
+    store = InMemoryUserStore()
+    store.add_user("viewer@vt.edu", "viewer", actor="bootstrap")
+    disabled = store.add_user("disabled@vt.edu", "viewer", actor="bootstrap")
+    store.update_user(disabled.email, actor="admin@vt.edu", status="disabled")
+    set_user_store(store)
+    return store
+
+
+def _auth(email: str) -> dict[str, str]:
+    return {"x-goog-iap-jwt-assertion": make_token(SIGNER, email=email)}
+
+
+class TestWebSocketEndpointAuthorisation:
+    def test_connect_disconnect_and_reconnect(self, client):
+        for _ in range(2):
+            with client.websocket_connect(WS_URL) as ws:
+                ws.send_text("ping")
+                assert ws.receive_json() == {"type": "pong"}
+        assert not ws_manager.has_connections("test-reconnect")
+
+    def test_refused_connect_without_identity_closes_1008(self, client, iap_mode):
+        _seed_users()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(WS_URL):
+                pass
+        assert exc_info.value.code == 1008
+
+    def test_refused_connect_for_unauthorised_user_closes_1008(self, client, iap_mode):
+        _seed_users()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(WS_URL, headers=_auth("stranger@example.com")):
+                pass
+        assert exc_info.value.code == 1008
+        assert "not_authorised" in exc_info.value.reason
+
+    def test_disabled_user_is_refused_on_websocket(self, client, iap_mode):
+        _seed_users()
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(WS_URL, headers=_auth("disabled@vt.edu")):
+                pass
+        assert exc_info.value.code == 1008
+
+    def test_authorised_viewer_can_connect_and_reconnect(self, client, iap_mode):
+        _seed_users()
+        headers = _auth("viewer@vt.edu")
+        for _ in range(2):
+            with client.websocket_connect(WS_URL, headers=headers) as ws:
+                ws.send_text("ping")
+                assert ws.receive_json() == {"type": "pong"}
+
+    def test_machine_caller_may_read_the_websocket(self, client, iap_mode):
+        _seed_users()
+        headers = {"Authorization": "Bearer staging-id-token"}
+        with client.websocket_connect(WS_URL, headers=headers) as ws:
+            ws.send_text("ping")
+            assert ws.receive_json() == {"type": "pong"}

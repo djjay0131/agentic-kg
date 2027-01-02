@@ -18,6 +18,7 @@ from agentic_kg_api.authorisation import (
     MACHINE_ALLOWED_ROUTES,
     PUBLIC_ROUTES,
     ROUTE_ROLES,
+    WEBSOCKET_METHOD,
     Actor,
     RouteRule,
     assert_actor_allowed,
@@ -27,6 +28,7 @@ from agentic_kg_api.authorisation import (
     set_authorisation_bootstrapped,
 )
 from agentic_kg_api.main import app
+from starlette.routing import WebSocketRoute
 
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -68,6 +70,34 @@ def _routes() -> set[tuple[str, str]]:
     return routes
 
 
+def _iter_routes(routes, prefix: str = ""):
+    """Walk FastAPI routes, descending into included routers with their prefix."""
+    for route in routes:
+        original = getattr(route, "original_router", None)
+        if original is not None:
+            context = getattr(route, "include_context", None)
+            child_prefix = prefix + (getattr(context, "prefix", "") or "")
+            yield from _iter_routes(original.routes, child_prefix)
+            continue
+        path = getattr(route, "path", None)
+        if path is not None:
+            yield prefix + path, route
+
+
+def _websocket_routes() -> set[tuple[str, str]]:
+    """Every WebSocket route, keyed under the synthetic ``WEBSOCKET`` method.
+
+    WebSocket routes never appear in the OpenAPI schema, so they are enumerated
+    from the app's route tree; a new handler without a rule fails the coverage
+    test below.
+    """
+    return {
+        (WEBSOCKET_METHOD, path)
+        for path, route in _iter_routes(app.routes)
+        if isinstance(route, WebSocketRoute)
+    }
+
+
 def test_every_mutating_route_has_a_role_rule():
     missing = [
         (method, path)
@@ -87,7 +117,32 @@ def _all_routes() -> set[tuple[str, str]]:
     for path, operations in app.openapi().get("paths", {}).items():
         for method in operations:
             routes.add((method.upper(), path))
+    routes |= _websocket_routes()
     return routes
+
+
+def test_every_websocket_route_has_a_role_rule():
+    missing = sorted(key for key in _websocket_routes() if key not in ROUTE_ROLES)
+    assert missing == [], (
+        "Add each WebSocket route to ROUTE_ROLES (under the WEBSOCKET method):\n"
+        + "\n".join(f"  {method} {path}" for method, path in missing)
+    )
+
+
+def test_websocket_routes_are_explicit_viewer_reads():
+    websocket_routes = _websocket_routes()
+    assert (WEBSOCKET_METHOD, "/api/agents/ws/workflows/{run_id}") in websocket_routes
+    for key in websocket_routes:
+        rule = ROUTE_ROLES[key]
+        assert rule.role == "viewer", key
+        assert rule.human_required is False, key
+        assert required_role(*key) == "viewer", key
+    for role in ["viewer", "reviewer", "admin"]:
+        actor = Actor(email=f"{role}@vt.edu", role=role)
+        for method, path in websocket_routes:
+            assert _status(actor, method, path) == 200, (role, method, path)
+    for method, path in websocket_routes:
+        assert _status(_machine("viewer"), method, path) == 200, (method, path)
 
 
 def test_no_stale_rules():
@@ -228,3 +283,9 @@ def test_unknown_mutation_fails_closed():
     assert required_role("POST", "/api/not-a-real-route") is None
     actor = Actor(email="admin@vt.edu", role="admin")
     assert _status(actor, "POST", "/api/not-a-real-route") == 403
+
+
+def test_unknown_websocket_fails_closed():
+    assert required_role(WEBSOCKET_METHOD, "/api/agents/ws/not-a-real-route") is None
+    actor = Actor(email="admin@vt.edu", role="admin")
+    assert _status(actor, WEBSOCKET_METHOD, "/api/agents/ws/not-a-real-route") == 403
