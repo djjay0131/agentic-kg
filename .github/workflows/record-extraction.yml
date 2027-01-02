@@ -42,7 +42,8 @@ jobs:
   record-extraction:
     name: Extraction ${{ inputs.mode }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 130 reasoning-model calls and the fixture is written only at the end.
+    timeout-minutes: 360
     # id-token: write is job-scoped for WIF (test_workflow_security.py keeps the
     # workflow-level block at contents: read).
     permissions:
