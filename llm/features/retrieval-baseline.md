@@ -160,6 +160,26 @@ own:
   keeps `importer_replay_client` as the documented fallback, and treats
   `ReplayMiss` as a hard error.
 
-No recording is committed in this change. The owner-authorized recording run,
-its committed fixture, and the regenerated report/D-8.7 reading are the
-follow-up.
+No recording was committed in that change. The owner-authorized recording run
+landed afterwards (T89, 2027-01-02):
+
+- Workflow run `53333073504` (`record-extraction.yml`, mode `record`,
+  `max_usd=25`) on `c0c962e`: 130 calls over 8 papers with `gpt-6.2-sol`,
+  reasoning effort `medium`, 265,858 input / 174,796 output tokens, actual
+  cost $2.279676, recorded `2027-01-02T18:11:58Z`.
+- The fixture is committed at the path `extraction_recording_path()` resolves
+  (`docs/ground-truth/extraction-recording.json`) with its run summary beside it
+  as `extraction-recording.summary.json`.
+- The baseline was rerun on it with seed 0 and `--graph-recording` (no
+  `ReplayMiss`); arm B now has ledger candidates for 8 of 8 papers. The new
+  report is [`retrieval-baseline-live-53333073504.md`](../../docs/evaluation/retrieval-baseline-live-53333073504.md);
+  the provisional report `retrieval-baseline-56629cf3.md` is unchanged.
+- Live passage-level nDCG@10: A 0.686, B 0.497, C 0.651; recall@10: A 0.907,
+  B 0.815, C 0.944. Paired C−A nDCG@10 is −0.035 (95% interval [−0.163,
+  +0.087], includes 0). Under the D-8.7 reading the gain is not distinguishable
+  from zero. The question set is still `draft`, the passages are still 27 coarse
+  passages, and one recording is one roll of a non-deterministic model.
+- A deterministic offline test asserts the committed recording replays every
+  prompt the baseline needs with no `ReplayMiss` and covers all 8 papers.
+
+D-8.7 itself is not applied.

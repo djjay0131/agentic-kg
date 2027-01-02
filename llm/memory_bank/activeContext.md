@@ -1,11 +1,35 @@
 # Active Context
 
-Last updated: 2026-12-28
+Last updated: 2027-01-02
 
 > Newest entries at the top. History through 2026-07 lives in
 > [`archive/activeContext-through-2026-07.md`](archive/activeContext-through-2026-07.md)
 > (moved there by a `memory:revise` on 2026-09-17). Keep this file under ~200
 > lines — archive again rather than letting it sprawl.
+
+## Live extraction recording committed and baseline rerun (2027-01-02, T89)
+
+`feat/baseline-live-recording` commits the owner-approved recording run
+`53333073504` (`record-extraction.yml`, mode record, `max_usd=25`, on `c0c962e`)
+and reruns the retrieval baseline on it.
+
+- **Fixture + summary.** `docs/ground-truth/extraction-recording.json` (130
+  responses) and `extraction-recording.summary.json` (130 calls, 8 papers,
+  `gpt-6.2-sol`, reasoning effort medium, 265,858 input / 174,796 output
+  tokens, $2.279676, recorded 2027-01-02T18:11:58Z) are committed at the path
+  `agentic_kg.paths` resolves. Checked for headers/keys before commit.
+- **Baseline rerun.** Seed 0, same fixture inputs as `retrieval-baseline.yml`,
+  plus `--graph-recording`. No `ReplayMiss`. Arm B has ledger candidates for
+  8 of 8 papers (was 4 of 8).
+- **Report.** New `docs/evaluation/retrieval-baseline-live-53333073504.md`
+  (provisional `retrieval-baseline-56629cf3.md` unchanged). Passage nDCG@10:
+  A 0.686, B 0.497, C 0.651; paired fused−full-text C−A −0.035
+  [−0.163, +0.087]. Under D-8.7 the gain is not distinguishable from zero;
+  D-8.7 is not applied. Report renderer now reads a sibling
+  `<stem>.summary.json` and an optional `--recording-run-id` into a recording
+  details block.
+- **Tests.** Offline deterministic test that the committed recording replays
+  every baseline prompt (no `ReplayMiss`, 8/8 coverage); renderer summary test.
 
 ## Live-extraction recording: estimate/record workflow + baseline replay (2026-12-28, T87)
 

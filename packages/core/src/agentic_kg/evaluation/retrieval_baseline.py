@@ -668,6 +668,39 @@ def score_graph_arm(
     return ArmResult(name="B", definition=definition, scores=scores, coverage=coverage)
 
 
+_RECORDING_SUMMARY_KEYS = (
+    "mode",
+    "model",
+    "reasoning_effort",
+    "actual_cost_usd",
+    "utc_time",
+    "calls",
+    "responses",
+    "requested_calls",
+    "papers",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "max_usd",
+    "status",
+    "git_sha",
+)
+
+
+def _load_recording_summary(recording_path: Path) -> dict[str, Any] | None:
+    """The ``<stem>.summary.json`` written beside a recording, if present."""
+    summary_path = recording_path.with_name(recording_path.stem + ".summary.json")
+    if not summary_path.is_file():
+        return None
+    try:
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return {key: payload[key] for key in _RECORDING_SUMMARY_KEYS if key in payload}
+
+
 def build_graph_arm(
     question_set: QuestionSet,
     corpus: Mapping[str, str],
@@ -675,6 +708,7 @@ def build_graph_arm(
     *,
     importer_output: Path | str | None,
     graph_recording: Path | str | None = None,
+    recording_run_id: str | None = None,
     k: int = DEFAULT_K,
 ) -> ArmResult:
     """Build arm B from the deterministic migration-evaluation ledger arm.
@@ -840,6 +874,11 @@ def build_graph_arm(
     }
     if recording_path is not None:
         coverage["recording"] = recording_path.name
+        summary = _load_recording_summary(recording_path)
+        if summary:
+            coverage["recording_summary"] = summary
+        if recording_run_id:
+            coverage["recording_run_id"] = recording_run_id
     return score_graph_arm(
         question_set, passages_by_slug, data, k=k, coverage=coverage
     )
@@ -1338,6 +1377,7 @@ def run_baseline(
     commit: str,
     importer_output: Path | str | None = None,
     graph_recording: Path | str | None = None,
+    recording_run_id: str | None = None,
     k: int = DEFAULT_K,
     seed: int = DEFAULT_SEED,
     resamples: int = DEFAULT_RESAMPLES,
@@ -1350,6 +1390,7 @@ def run_baseline(
         passages_by_slug,
         importer_output=importer_output,
         graph_recording=graph_recording,
+        recording_run_id=recording_run_id,
         k=k,
     )
     arm_c = arm_fused(question_set, arm_a, arm_b, k=k)
@@ -1434,6 +1475,38 @@ def _paired_table(report: Mapping[str, Any], level: str) -> list[str]:
     for metric in metric_names:
         cells = [_fmt_pair(pairs[pair].get(metric)) for pair in pair_names]
         lines.append(f"| {metric} | " + " | ".join(cells) + " |")
+    lines.append("")
+    return lines
+
+
+def _recording_block(coverage: Mapping[str, Any]) -> list[str]:
+    summary = coverage.get("recording_summary") or {}
+    run_id = coverage.get("recording_run_id")
+    if not summary and not run_id:
+        return []
+    lines = ["### Recording details", ""]
+    if run_id:
+        lines.append(f"- Workflow run: `{run_id}`")
+    if summary.get("model"):
+        effort = summary.get("reasoning_effort")
+        suffix = f" (reasoning effort `{effort}`)" if effort else ""
+        lines.append(f"- Model: `{summary['model']}`{suffix}")
+    if summary.get("actual_cost_usd") is not None:
+        lines.append(f"- Recorded cost: `${summary['actual_cost_usd']}`")
+    if summary.get("utc_time"):
+        lines.append(f"- Recorded at: `{summary['utc_time']}`")
+    if summary.get("calls") is not None:
+        responses = summary.get("responses", summary.get("calls"))
+        lines.append(f"- Calls: {summary.get('calls')} ({responses} responses)")
+    if summary.get("papers") is not None:
+        lines.append(f"- Papers recorded: {summary['papers']}")
+    if summary.get("input_tokens") is not None or summary.get("output_tokens") is not None:
+        lines.append(
+            f"- Tokens: {summary.get('input_tokens', 'n/a')} input / "
+            f"{summary.get('output_tokens', 'n/a')} output"
+        )
+    if summary.get("git_sha"):
+        lines.append(f"- Recorded on commit: `{summary['git_sha']}`")
     lines.append("")
     return lines
 
@@ -1556,6 +1629,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"`{coverage.get('recording', '')}`; no legacy-importer replay was used.",
                 "",
             ]
+            lines += _recording_block(coverage)
         else:
             lines += [
                 f"Arm B had ledger candidates for {len(covered)} of {len(papers)} papers "
@@ -1642,6 +1716,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resamples", type=int, default=DEFAULT_RESAMPLES, help="bootstrap resamples"
     )
+    parser.add_argument(
+        "--recording-run-id",
+        help="workflow run id that produced --graph-recording, stamped in the report",
+    )
     parser.add_argument("--out-json", required=True, help="JSON report destination")
     parser.add_argument("--out-md", required=True, help="Markdown report destination")
     parser.add_argument("--commit", help="commit to stamp (default: git rev-parse HEAD)")
@@ -1665,6 +1743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             commit=args.commit or _git_commit(),
             importer_output=args.importer_output,
             graph_recording=args.graph_recording,
+            recording_run_id=args.recording_run_id,
             k=args.k,
             seed=args.seed,
             resamples=args.resamples,

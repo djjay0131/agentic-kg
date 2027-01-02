@@ -8,6 +8,7 @@ the capture does not hold.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -17,12 +18,16 @@ from agentic_kg.evaluation.retrieval_baseline import (
     QuestionSet,
     build_graph_arm,
     build_passages,
+    load_corpus_texts,
+    load_questions,
     render_markdown,
     run_baseline,
 )
 from agentic_kg.migration.ingestion._contracts import ReplayMiss
+from agentic_kg.migration.ingestion.recording import extraction_recording_path
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
+CHAIN_ROOT = REPO_ROOT / "packages/core/tests/extraction/fixtures/ground_truth_chain"
 TINY_CAPTURE = (
     REPO_ROOT / "packages/core/tests/evaluation/fixtures/tiny_capture.json"
 )
@@ -128,3 +133,62 @@ def test_a_missing_recording_path_is_an_error(tmp_path: Path) -> None:
             importer_output=None,
             graph_recording=tmp_path / "missing-capture.json",
         )
+
+
+def test_committed_recording_replays_every_baseline_prompt_offline() -> None:
+    """The committed live recording covers every prompt arm B asks for."""
+    recording = extraction_recording_path(start=Path(__file__))
+    assert recording.is_file(), f"committed recording missing at {recording}"
+    corpus = load_corpus_texts(CHAIN_ROOT)
+    question_set = load_questions(CHAIN_ROOT / "questions.v1.yml", corpus)
+    arm = build_graph_arm(
+        question_set,
+        corpus,
+        build_passages(corpus),
+        importer_output=None,
+        graph_recording=recording,
+    )
+
+    assert arm.available
+    assert arm.coverage is not None
+    assert arm.coverage["client"] == "recording"
+    assert arm.coverage["recording"] == recording.name
+    assert arm.coverage["papers_with_candidates"] == arm.coverage["papers"]
+    assert len(arm.coverage["papers_with_candidates"]) == 8
+    summary = arm.coverage["recording_summary"]
+    assert summary["model"] == "gpt-6.2-sol"
+    assert summary["reasoning_effort"] == "medium"
+    assert summary["calls"] == 130
+    assert summary["responses"] == 130
+
+
+def test_recording_details_are_rendered_from_the_summary(tmp_path: Path) -> None:
+    capture = tmp_path / "tiny_capture.json"
+    capture.write_text(TINY_CAPTURE.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "tiny_capture.summary.json").write_text(
+        json.dumps(
+            {
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "medium",
+                "actual_cost_usd": 2.279676,
+                "utc_time": "2027-01-02T18:11:58Z",
+                "calls": 130,
+                "responses": 130,
+            }
+        ),
+        encoding="utf-8",
+    )
+    corpus = {"cskg": TINY_TEXT}
+    report = run_baseline(
+        _question_set(),
+        corpus,
+        build_passages(corpus),
+        commit="deadbeef",
+        graph_recording=capture,
+        recording_run_id="53333073504",
+    )
+    rendered = render_markdown(report)
+    assert "Workflow run: `53333073504`" in rendered
+    assert "Model: `gpt-6.2-sol` (reasoning effort `medium`)" in rendered
+    assert "Recorded cost: `$2.279676`" in rendered
+    assert "Recorded at: `2027-01-02T18:11:58Z`" in rendered
