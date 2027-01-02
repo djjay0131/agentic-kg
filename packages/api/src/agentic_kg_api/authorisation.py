@@ -6,12 +6,14 @@ authenticated principal may perform it. It is deliberately one place:
 * :func:`resolve_actor` turns the request's identity into an :class:`Actor`
   (a verified IAP email with its stored role, a dev admin, or a trusted machine
   caller) and fails closed on a store error.
-* :data:`ROUTE_ROLES` is the explicit role rule for every mutating route and for
-  the admin reads. A test enumerates the FastAPI app and fails if a route has no
-  rule, so a new mutating route cannot ship unprotected.
+* :data:`ROUTE_ROLES` is the explicit role rule for every mutating route, the
+  admin reads and the WebSocket routes (classified under the synthetic
+  ``WEBSOCKET`` method). A test enumerates the FastAPI app and fails if a route
+  has no rule, so a new mutating or WebSocket route cannot ship unprotected.
 * :func:`enforce_authorisation` is installed as an application dependency, so
-  the check runs for every HTTP route even when the endpoint forgot a
-  ``Depends``.
+  the check runs for every HTTP route and WebSocket handshake even when the
+  endpoint forgot a ``Depends``. A refused WebSocket is closed with the
+  policy-violation code 1008, never a handshake 500.
 
 Reads are ``viewer``. ``AUTH_MODE=dev`` keeps working: a request with no
 identity is left alone (local/tests), and ``X-User-ID`` maps to a dev admin.
@@ -32,6 +34,9 @@ from agentic_kg.app_users import (
     role_at_least,
 )
 from fastapi import Header, HTTPException, Request
+from starlette.exceptions import WebSocketException
+from starlette.requests import HTTPConnection
+from starlette.status import WS_1008_POLICY_VIOLATION
 
 from agentic_kg_api.config import AUTH_MODE_DEV, get_api_config
 from agentic_kg_api.iap import IapAuthError, verify_iap_jwt
@@ -76,6 +81,15 @@ IDENTITY_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
 _ADMIN = "admin"
 _REVIEWER = "reviewer"
 _VIEWER = "viewer"
+
+#: Synthetic method used to classify WebSocket route templates in
+#: :data:`ROUTE_ROLES`. A WebSocket handshake carries no HTTP method, so it gets
+#: its own key; leaving a WebSocket route out of the table fails closed.
+WEBSOCKET_METHOD = "WEBSOCKET"
+
+#: Methods that only read state. A machine caller may use these without being
+#: listed in :data:`MACHINE_ALLOWED_ROUTES`, which exists for mutations.
+_READ_METHODS = frozenset({"GET", "HEAD", WEBSOCKET_METHOD})
 
 
 @dataclass(frozen=True)
@@ -162,6 +176,13 @@ ROUTE_ROLES: dict[tuple[str, str], RouteRule] = {
     ("DELETE", "/api/agents/workflows/{run_id}"): RouteRule(
         _REVIEWER, human_required=False
     ),
+    # WebSocket streams (read-only): a viewer may watch workflow updates, and a
+    # machine caller is trusted as a reader like it is for GET. The route must
+    # be listed explicitly; an unclassified WebSocket route fails closed.
+    (
+        WEBSOCKET_METHOD,
+        "/api/agents/ws/workflows/{run_id}",
+    ): RouteRule(_VIEWER, human_required=False),
     # User management (admin) — human-only.
     ("GET", "/api/admin/users"): RouteRule(_ADMIN, human_required=True),
     ("POST", "/api/admin/users"): RouteRule(_ADMIN, human_required=True),
@@ -337,14 +358,16 @@ def _machine_role() -> str:
     return role if role in ROLE_RANK else "viewer"
 
 
-def resolve_actor(request: Request) -> Optional[Actor]:
+def resolve_actor(connection: HTTPConnection) -> Optional[Actor]:
     """Resolve the request principal, or ``None`` when there is no identity.
 
-    Raises 503 when the user store is unreachable (never falls open) and lets
-    :class:`IapAuthError` surface as 401 for an invalid assertion.
+    Works for both HTTP requests and WebSocket handshakes (their headers are the
+    handshake headers). Raises 503 when the user store is unreachable (never
+    falls open) and lets :class:`IapAuthError` surface as 401 for an invalid
+    assertion.
     """
-    cached = getattr(request.state, "actor", None)
-    if getattr(request.state, "actor_resolved", False):
+    cached = getattr(connection.state, "actor", None)
+    if getattr(connection.state, "actor_resolved", False):
         return cached
 
     config = get_api_config()
@@ -352,30 +375,30 @@ def resolve_actor(request: Request) -> Optional[Actor]:
     if config.auth_mode == AUTH_MODE_DEV:
         # Local/dev: no identity is the historical public-behaviour fallback;
         # X-User-ID is a dev admin.
-        header = request.headers.get("X-User-ID")
+        header = connection.headers.get("X-User-ID")
         if header and header.strip():
             actor: Optional[Actor] = Actor(
                 email=header.strip(), role="admin", status="active"
             )
         else:
             actor = None
-        request.state.actor = actor
-        request.state.actor_resolved = True
+        connection.state.actor = actor
+        connection.state.actor_resolved = True
         return actor
 
-    assertion = request.headers.get("x-goog-iap-jwt-assertion") or request.headers.get(
-        "x-iap-jwt-assertion"
-    )
+    assertion = connection.headers.get(
+        "x-goog-iap-jwt-assertion"
+    ) or connection.headers.get("x-iap-jwt-assertion")
 
     if not assertion:
-        caller = (request.headers.get(UI_CALLER_HEADER) or "").strip().lower()
+        caller = (connection.headers.get(UI_CALLER_HEADER) or "").strip().lower()
         if caller == UI_CALLER_VALUE:
             # The UI always forwards the assertion for a signed-in browser. A
             # missing assertion is a transport failure, not a machine caller.
-            request.state.actor = None
-            request.state.actor_resolved = True
+            connection.state.actor = None
+            connection.state.actor_resolved = True
             return None
-        authorization = request.headers.get("authorization") or ""
+        authorization = connection.headers.get("authorization") or ""
         if authorization.lower().startswith("bearer "):
             # A private-API machine caller (Cloud Run IAM has already admitted
             # it). It is a service identity, never a human: it may only use the
@@ -387,11 +410,11 @@ def resolve_actor(request: Request) -> Optional[Actor]:
                 status="active",
                 machine=True,
             )
-            request.state.actor = actor
-            request.state.actor_resolved = True
+            connection.state.actor = actor
+            connection.state.actor_resolved = True
             return actor
-        request.state.actor = None
-        request.state.actor_resolved = True
+        connection.state.actor = None
+        connection.state.actor_resolved = True
         return None
 
     if not config.iap_audience:
@@ -417,15 +440,15 @@ def resolve_actor(request: Request) -> Optional[Actor]:
         )
     else:
         actor = Actor(email=email, role=user.role, status=user.status)
-    request.state.actor = actor
-    request.state.actor_resolved = True
+    connection.state.actor = actor
+    connection.state.actor_resolved = True
     return actor
 
 
-def _route_template(request: Request) -> str:
-    route = request.scope.get("route")
+def _route_template(connection: HTTPConnection) -> str:
+    route = connection.scope.get("route")
     template = getattr(route, "path", None)
-    return template or request.url.path
+    return template or connection.url.path
 
 
 def route_rule(method: str, template: str) -> Optional[RouteRule]:
@@ -502,7 +525,7 @@ def assert_actor_allowed(actor: Optional[Actor], method: str, template: str) -> 
                     ),
                 },
             )
-        if method.upper() not in {"GET", "HEAD"}:
+        if method.upper() not in _READ_METHODS:
             if key not in MACHINE_ALLOWED_ROUTES:
                 raise _deny(
                     403,
@@ -554,16 +577,56 @@ def assert_actor_allowed(actor: Optional[Actor], method: str, template: str) -> 
         )
 
 
-async def enforce_authorisation(request: Request) -> None:
-    """Application-level dependency: authorise every HTTP request."""
-    if request.method == "OPTIONS":
+def _denial_reason(exc: HTTPException) -> str:
+    """A short WebSocket close reason for a refused handshake."""
+    detail = exc.detail
+    if isinstance(detail, dict):
+        reason = str(detail.get("code") or detail.get("message") or detail)
+    else:
+        reason = str(detail or "")
+    # RFC 6455 caps a close reason at 123 UTF-8 bytes.
+    return reason.encode("utf-8")[:120].decode("utf-8", errors="ignore")
+
+
+def _enforce_websocket_authorisation(websocket: HTTPConnection) -> None:
+    """Authorise a WebSocket handshake, closing with 1008 on refusal.
+
+    A refused handshake must never surface as an unhandled dependency error
+    (HTTP 500). Any authorisation failure -- missing/invalid identity, an
+    unauthorised account, a role shortfall, an unclassified route or a store
+    outage -- becomes a policy-violation close (1008).
+    """
+    template = _route_template(websocket)
+    try:
+        actor = resolve_actor(websocket)
+        assert_actor_allowed(actor, WEBSOCKET_METHOD, template)
+    except HTTPException as exc:
+        reason = _denial_reason(exc)
+        logger.info(
+            "refused WebSocket connection (%s): %s",
+            template,
+            reason,
+        )
+        raise WebSocketException(
+            code=WS_1008_POLICY_VIOLATION,
+            reason=reason,
+        ) from exc
+
+
+async def enforce_authorisation(connection: HTTPConnection) -> None:
+    """Application-level dependency: authorise every HTTP and WebSocket route."""
+    if connection.scope.get("type") == "websocket":
+        _enforce_websocket_authorisation(connection)
         return
-    template = _route_template(request)
-    if (request.method.upper(), template) in PUBLIC_ROUTES:
+    method = connection.scope.get("method", "")
+    if method == "OPTIONS":
+        return
+    template = _route_template(connection)
+    if (method.upper(), template) in PUBLIC_ROUTES:
         # Probes, docs and the API-key check must never touch the user store.
         return
-    actor = resolve_actor(request)
-    assert_actor_allowed(actor, request.method, template)
+    actor = resolve_actor(connection)
+    assert_actor_allowed(actor, method, template)
 
 
 def current_user(
@@ -680,4 +743,5 @@ __all__ = [
     "set_user_store",
     "UI_CALLER_HEADER",
     "UI_CALLER_VALUE",
+    "WEBSOCKET_METHOD",
 ]
