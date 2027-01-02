@@ -1,0 +1,18 @@
+{
+  "actual_cost_usd": 2.279676,
+  "calls": 130,
+  "git_sha": "c0c962e294700fe331299c97104237dc76ebb611",
+  "input_tokens": 265858,
+  "max_usd": 25.0,
+  "mode": "record",
+  "model": "gpt-6.2-sol",
+  "output_tokens": 174796,
+  "papers": 8,
+  "reasoning_effort": "medium",
+  "recording_file": "extraction-recording.json",
+  "requested_calls": 130,
+  "responses": 130,
+  "status": "recorded",
+  "total_tokens": 440654,
+  "utc_time": "2027-01-02T18:11:58Z"
+}

@@ -1,0 +1,480 @@
+<h1 id="retrieval-baseline--provisional">Retrieval baseline — provisional</h1>
+
+<p>Projection of the design note <strong>agentic-kg — Patterns from an external research-desk workflow: decisions and plan (2026-12-07)</strong>.
+Feature spec: <strong>Retrieval baseline (retrieval-baseline)</strong>.
+Derived view in the Artifacts directory (evaluation section). The JSON report is a build artifact and is not committed.</p>
+
+<blockquote>
+  <p><strong>Provisional.</strong> The question set’s status is <code class="language-plaintext highlighter-rouge">draft</code>, so every number below is provisional until the owner approves and freezes it (D-8.2).</p>
+</blockquote>
+
+<ul>
+  <li>Commit: <code class="language-plaintext highlighter-rouge">c0c962e294700fe331299c97104237dc76ebb611</code></li>
+  <li>Question set: version <code class="language-plaintext highlighter-rouge">1</code>, status <code class="language-plaintext highlighter-rouge">draft</code></li>
+  <li>Question-set SHA-256: <code class="language-plaintext highlighter-rouge">56629cf3f5037daffb01ed2e6e0ba96bb9f370460b8f64c630838c1f08b20afc</code></li>
+  <li>Questions: 30 total, 27 answerable, 3 unanswerable</li>
+  <li>Seed: <code class="language-plaintext highlighter-rouge">0</code>; k: <code class="language-plaintext highlighter-rouge">10</code>; bootstrap resamples: <code class="language-plaintext highlighter-rouge">1000</code></li>
+  <li>Corpus: 8 papers, 27 passages</li>
+</ul>
+
+<h2 id="arms">Arms</h2>
+
+<ul>
+  <li><strong>Arm A</strong> (BM25 Okapi (k1=1.5, b=0.75) over passage text)</li>
+  <li><strong>Arm B</strong> (BM25 of the question against the texts of ledger candidates evidenced in the passage, plus one relation hop at discount 0.5)</li>
+  <li><strong>Arm C</strong> (reciprocal rank fusion of A and B (k=60))</li>
+</ul>
+
+<p>Arm B is graded on ledger-level candidates, not the canonical graph (D-8.5). There is no dense arm (D-8.4) and no pass threshold (D-8.6). Unanswerable questions are excluded from ranking metrics and reported separately (D-8.3).</p>
+
+<p>Arm B had ledger candidates for 8 of 8 papers (cskg, cskg2, empire, fact_completion, hypothesis_generation, kg_construction_survey, kg_validation_hitl, llm_ontology_gen). Arm B’s completions came from the committed live extraction recording <code class="language-plaintext highlighter-rouge">extraction-recording.json</code>; no legacy-importer replay was used.</p>
+
+<h3 id="recording-details">Recording details</h3>
+
+<ul>
+  <li>Workflow run: <code class="language-plaintext highlighter-rouge">53333073504</code></li>
+  <li>Model: <code class="language-plaintext highlighter-rouge">gpt-6.2-sol</code> (reasoning effort <code class="language-plaintext highlighter-rouge">medium</code>)</li>
+  <li>Recorded cost: <code class="language-plaintext highlighter-rouge">$2.279676</code></li>
+  <li>Recorded at: <code class="language-plaintext highlighter-rouge">2027-01-02T18:11:58Z</code></li>
+  <li>Calls: 130 (130 responses)</li>
+  <li>Papers recorded: 8</li>
+  <li>Tokens: 265858 input / 174796 output</li>
+  <li>Recorded on commit: <code class="language-plaintext highlighter-rouge">c0c962e294700fe331299c97104237dc76ebb611</code></li>
+</ul>
+
+<h2 id="side-by-side-with-the-provisional-report">Side-by-side with the provisional report</h2>
+
+<p>Comparison against <a href="retrieval-baseline-56629cf3.html"><code class="language-plaintext highlighter-rouge">retrieval-baseline-56629cf3.md</code></a> (the legacy-importer replay fixture). The old report is kept unchanged.</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>provisional A</th>
+      <th>live A</th>
+      <th>provisional B</th>
+      <th>live B</th>
+      <th>provisional C</th>
+      <th>live C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>passage recall@10</td>
+      <td>0.907</td>
+      <td>0.907</td>
+      <td>0.074</td>
+      <td>0.815</td>
+      <td>0.907</td>
+      <td>0.944</td>
+    </tr>
+    <tr>
+      <td>passage ndcg@10</td>
+      <td>0.686</td>
+      <td>0.686</td>
+      <td>0.064</td>
+      <td>0.497</td>
+      <td>0.503</td>
+      <td>0.651</td>
+    </tr>
+    <tr>
+      <td>paper recall@10</td>
+      <td>0.944</td>
+      <td>0.944</td>
+      <td>0.481</td>
+      <td>0.981</td>
+      <td>1.000</td>
+      <td>0.981</td>
+    </tr>
+    <tr>
+      <td>paper ndcg@10</td>
+      <td>0.861</td>
+      <td>0.861</td>
+      <td>0.418</td>
+      <td>0.809</td>
+      <td>0.752</td>
+      <td>0.836</td>
+    </tr>
+  </tbody>
+</table>
+
+<table>
+  <thead>
+    <tr>
+      <th>paired difference (fused − full text, C−A)</th>
+      <th>provisional</th>
+      <th>live</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>passage recall@10</td>
+      <td>+0.000 [−0.074, +0.074]</td>
+      <td>+0.037 [−0.037, +0.130]</td>
+    </tr>
+    <tr>
+      <td>passage ndcg@10</td>
+      <td>−0.183 [−0.263, −0.077]</td>
+      <td>−0.035 [−0.163, +0.087]</td>
+    </tr>
+    <tr>
+      <td>paper recall@10</td>
+      <td>+0.056 [+0.000, +0.148]</td>
+      <td>+0.037 [+0.000, +0.111]</td>
+    </tr>
+    <tr>
+      <td>paper ndcg@10</td>
+      <td>−0.110 [−0.214, +0.007]</td>
+      <td>−0.025 [−0.111, +0.061]</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Graph-arm candidate coverage rose from 4 of 8 papers (<code class="language-plaintext highlighter-rouge">cskg</code>, <code class="language-plaintext highlighter-rouge">cskg2</code>, <code class="language-plaintext highlighter-rouge">empire</code>, <code class="language-plaintext highlighter-rouge">llm_ontology_gen</code>) in the provisional run to 8 of 8 papers in the live run (adding <code class="language-plaintext highlighter-rouge">fact_completion</code>, <code class="language-plaintext highlighter-rouge">hypothesis_generation</code>, <code class="language-plaintext highlighter-rouge">kg_construction_survey</code>, <code class="language-plaintext highlighter-rouge">kg_validation_hitl</code>).</p>
+
+<p>Caveats that still apply: the question set (<code class="language-plaintext highlighter-rouge">questions.v1.yml</code>) is <code class="language-plaintext highlighter-rouge">draft</code>; there are 27 coarse passages over 8 papers; and one recording is one roll of a non-deterministic model, not a repeatable extraction. The provisional report’s D-8.7 reading therefore cannot be carried over mechanically; under D-8.7, the live fused-vs-full-text passage nDCG@10 interval includes zero, so the gain is not distinguishable from zero on this draft set.</p>
+
+<h2 id="passage-level-metrics">Passage-level metrics</h2>
+
+<h3 id="all-answerable-questions">All answerable questions</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.796 (n=27)</td>
+      <td>0.611 (n=27)</td>
+      <td>0.722 (n=27)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>0.907 (n=27)</td>
+      <td>0.815 (n=27)</td>
+      <td>0.944 (n=27)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.641 (n=27)</td>
+      <td>0.413 (n=27)</td>
+      <td>0.600 (n=27)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.686 (n=27)</td>
+      <td>0.497 (n=27)</td>
+      <td>0.651 (n=27)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3 id="paper-level">Paper level</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.944 (n=27)</td>
+      <td>0.870 (n=27)</td>
+      <td>0.963 (n=27)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>0.944 (n=27)</td>
+      <td>0.981 (n=27)</td>
+      <td>0.981 (n=27)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.849 (n=27)</td>
+      <td>0.784 (n=27)</td>
+      <td>0.799 (n=27)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.861 (n=27)</td>
+      <td>0.809 (n=27)</td>
+      <td>0.836 (n=27)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="by-question-kind">By question kind</h2>
+
+<h4 id="single_fact-passage">single_fact (passage)</h4>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.917 (n=12)</td>
+      <td>0.750 (n=12)</td>
+      <td>0.833 (n=12)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>0.917 (n=12)</td>
+      <td>0.917 (n=12)</td>
+      <td>1.000 (n=12)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.569 (n=12)</td>
+      <td>0.474 (n=12)</td>
+      <td>0.541 (n=12)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.658 (n=12)</td>
+      <td>0.576 (n=12)</td>
+      <td>0.652 (n=12)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h4 id="multi_fact-passage">multi_fact (passage)</h4>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.833 (n=6)</td>
+      <td>0.500 (n=6)</td>
+      <td>0.667 (n=6)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>1.000 (n=6)</td>
+      <td>0.667 (n=6)</td>
+      <td>1.000 (n=6)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.861 (n=6)</td>
+      <td>0.208 (n=6)</td>
+      <td>0.514 (n=6)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.893 (n=6)</td>
+      <td>0.320 (n=6)</td>
+      <td>0.627 (n=6)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h4 id="cross_paper-passage">cross_paper (passage)</h4>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.583 (n=6)</td>
+      <td>0.500 (n=6)</td>
+      <td>0.583 (n=6)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>0.833 (n=6)</td>
+      <td>0.750 (n=6)</td>
+      <td>0.833 (n=6)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.621 (n=6)</td>
+      <td>0.514 (n=6)</td>
+      <td>0.688 (n=6)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.594 (n=6)</td>
+      <td>0.529 (n=6)</td>
+      <td>0.655 (n=6)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h4 id="comparison-passage">comparison (passage)</h4>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>arm A</th>
+      <th>arm B</th>
+      <th>arm C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>0.667 (n=3)</td>
+      <td>0.500 (n=3)</td>
+      <td>0.667 (n=3)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>0.833 (n=3)</td>
+      <td>0.833 (n=3)</td>
+      <td>0.833 (n=3)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>0.528 (n=3)</td>
+      <td>0.381 (n=3)</td>
+      <td>0.833 (n=3)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>0.570 (n=3)</td>
+      <td>0.473 (n=3)</td>
+      <td>0.690 (n=3)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="paired-differences">Paired differences</h2>
+
+<h3 id="paired-differences-passage-level">Paired differences, passage level</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>C-A</th>
+      <th>B-A</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>-0.074 [-0.241, +0.093] (n=27)</td>
+      <td>-0.185 [-0.389, +0.037] (n=27)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>+0.037 [-0.037, +0.130] (n=27)</td>
+      <td>-0.093 [-0.259, +0.056] (n=27)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>-0.041 [-0.205, +0.128] (n=27)</td>
+      <td>-0.228 [-0.427, -0.026] (n=27)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>-0.035 [-0.163, +0.087] (n=27)</td>
+      <td>-0.189 [-0.372, -0.009] (n=27)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3 id="paired-differences-paper-level">Paired differences, paper level</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>metric</th>
+      <th>C-A</th>
+      <th>B-A</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>recall@5</td>
+      <td>+0.019 [-0.056, +0.111] (n=27)</td>
+      <td>-0.074 [-0.222, +0.074] (n=27)</td>
+    </tr>
+    <tr>
+      <td>recall@10</td>
+      <td>+0.037 [+0.000, +0.111] (n=27)</td>
+      <td>+0.037 [+0.000, +0.111] (n=27)</td>
+    </tr>
+    <tr>
+      <td>mrr</td>
+      <td>-0.049 [-0.167, +0.065] (n=27)</td>
+      <td>-0.065 [-0.216, +0.086] (n=27)</td>
+    </tr>
+    <tr>
+      <td>ndcg@10</td>
+      <td>-0.025 [-0.111, +0.061] (n=27)</td>
+      <td>-0.052 [-0.166, +0.074] (n=27)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="unanswerable-questions">Unanswerable questions</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>question</th>
+      <th>top score A</th>
+      <th>top score B</th>
+      <th>top score C</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>q28</td>
+      <td>12.098</td>
+      <td>21.760</td>
+      <td>0.031</td>
+    </tr>
+    <tr>
+      <td>q29</td>
+      <td>18.937</td>
+      <td>18.686</td>
+      <td>0.031</td>
+    </tr>
+    <tr>
+      <td>q30</td>
+      <td>10.742</td>
+      <td>18.114</td>
+      <td>0.032</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="decision">Decision</h2>
+
+<p><strong>D-8.7 reading:</strong> the fused arm’s nDCG@10 gain over full text is not distinguishable from zero on this draft set (passage level mean -0.035, 95% interval [-0.163, +0.087] includes 0). Per D-8.7, item 3 proceeds only as far as its shadow phase, and items 4b and 9 stay parked until a larger corpus is measured. At paper level the C−A nDCG@10 difference is -0.025 (95% interval [-0.111, +0.061]). The set is still provisional, so the reading is provisional too.</p>
